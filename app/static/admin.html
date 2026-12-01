@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>沙漠风暴助手 - Accounts</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0 auto; max-width: 800px; padding: 16px; color: #222; }
+  section { border: 1px solid #ccc; border-radius: 6px; padding: 12px; margin-bottom: 16px; }
+  h2 { margin: 0 0 8px; font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #eee; padding: 4px; text-align: left; }
+  input { font: inherit; padding: 2px 4px; }
+  button { font: inherit; padding: 4px 10px; cursor: pointer; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .muted { color: #777; }
+  #status { color: #06c; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<p><a href="/">&larr; Back to the assistant</a></p>
+<h1>Accounts</h1>
+<div id="status"></div>
+<section>
+  <h2>Accounts that can use the app</h2>
+  <div class="muted">Each account manages the data of one alliance and can do everything in it; accounts never see other alliances' data. Admins can also manage accounts and alliances.</div>
+  <table>
+    <thead><tr><th>Username</th><th>Alliance</th><th>Role</th><th>Created</th><th></th></tr></thead>
+    <tbody id="users"></tbody>
+  </table>
+</section>
+<section>
+  <h2>Add account</h2>
+  <form id="add" class="row">
+    <input id="newName" placeholder="Username" autocomplete="off" required>
+    <input id="newAlliance" placeholder="Alliance" list="allianceList" autocomplete="off" required>
+    <datalist id="allianceList"></datalist>
+    <input id="newPassword" type="password" placeholder="Password (8+ characters)" autocomplete="new-password" required>
+    <label><input id="newAdmin" type="checkbox"> admin</label>
+    <button>Add</button>
+  </form>
+</section>
+<section>
+  <h2>Alliances</h2>
+  <div class="muted">An alliance is created by giving an account its name. Renaming changes it everywhere (accounts and all stored data); it cannot be merged into an existing alliance.</div>
+  <table>
+    <thead><tr><th>Alliance</th><th>Accounts</th><th>Members</th><th></th></tr></thead>
+    <tbody id="alliances"></tbody>
+  </table>
+</section>
+<script>
+const $ = (id) => document.getElementById(id);
+const say = (m) => { $("status").textContent = m; };
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k.startsWith("on") ? el.addEventListener(k.slice(2), v) : (el[k] = v);
+  el.append(...kids);
+  return el;
+}
+async function api(path, method = "GET", body) {
+  const res = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  if (res.status === 401 || res.status === 403) return location.assign("/");
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}
+let me = "";
+async function act(fn, ok) {
+  try {
+    const res = await fn();
+    render(Array.isArray(res) ? res : res.users);
+    await loadAlliances();
+    say(ok);
+  } catch (e) { say(e.message); }
+}
+async function loadAlliances() {
+  const list = await api("/api/admin/alliances");
+  $("allianceList").replaceChildren(...list.map((a) => h("option", { value: a.name })));
+  $("alliances").replaceChildren(...list.map((a) => h("tr", {},
+    h("td", { textContent: a.name }), h("td", { textContent: a.accounts }), h("td", { textContent: a.members }),
+    h("td", {}, h("button", { textContent: "Rename", onclick: () => {
+      const name = prompt(`New name for the alliance ${a.name}:`, a.name);
+      if (name && name.trim() && name.trim() !== a.name)
+        act(() => api(`/api/admin/alliances/${encodeURIComponent(a.name)}`, "PUT", { new_name: name }), `Renamed ${a.name} to ${name.trim()}.`);
+    } })))));
+}
+function render(users) {
+  $("users").replaceChildren(...users.map((u) => {
+    const url = `/api/admin/users/${encodeURIComponent(u.username)}`;
+    const self = u.username.toLowerCase() === me.toLowerCase();
+    return h("tr", {},
+      h("td", { textContent: u.username + (self ? " (you)" : "") }),
+      h("td", { textContent: u.alliance }),
+      h("td", { textContent: u.is_admin ? "admin" : "member" }),
+      h("td", { class: "muted", textContent: new Date(u.created_at * 1000).toLocaleDateString() }),
+      h("td", {},
+        h("button", { textContent: "Change alliance", onclick: () => {
+          const name = prompt(`Alliance for ${u.username}:`, u.alliance);
+          if (name && name.trim() && name.trim() !== u.alliance)
+            act(() => api(url, "PUT", { alliance: name }), `${u.username} now manages ${name.trim()}.`);
+        } }), " ",
+        h("button", { textContent: "Reset password", onclick: () => {
+          const pw = prompt(`New password for ${u.username} (8+ characters). They will be signed out everywhere.`);
+          if (pw) act(() => api(url, "PUT", { password: pw }), `Password reset for ${u.username}.`);
+        } }), " ",
+        self ? "" : h("button", { textContent: u.is_admin ? "Remove admin" : "Make admin", onclick: () =>
+          act(() => api(url, "PUT", { is_admin: !u.is_admin }), `Updated ${u.username}.`) }), " ",
+        self ? "" : h("button", { textContent: "Delete", onclick: () => {
+          if (confirm(`Delete the account ${u.username}?`)) act(() => api(url, "DELETE"), `Deleted ${u.username}.`);
+        } })));
+  }));
+}
+$("add").onsubmit = (e) => {
+  e.preventDefault();
+  act(() => api("/api/admin/users", "POST", { username: $("newName").value, password: $("newPassword").value, alliance: $("newAlliance").value, is_admin: $("newAdmin").checked }),
+    `Added ${$("newName").value}.`).then(() => { $("newName").value = $("newPassword").value = ""; $("newAdmin").checked = false; });
+};
+api("/api/me").then(async (u) => { me = u.username; render(await api("/api/admin/users")); await loadAlliances(); });
+</script>
+</body>
+</html>

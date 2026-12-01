@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>沙漠风暴助手</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 16px; color: #222; }
+  section { border: 1px solid #ccc; border-radius: 6px; padding: 12px; margin-bottom: 16px; }
+  h2 { margin: 0 0 8px; font-size: 16px; }
+  summary { cursor: pointer; }
+  summary h2 { display: inline; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border-bottom: 1px solid #eee; padding: 3px 4px; text-align: left; }
+  input, select { font: inherit; padding: 2px 4px; }
+  td input[type=text] { width: 100%; box-sizing: border-box; }
+  td input[type=number] { width: 8em; }
+  button { font: inherit; padding: 4px 10px; cursor: pointer; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  .slots { display: flex; gap: 12px; flex-wrap: wrap; }
+  .slot { flex: 1 1 300px; border: 1px solid #ddd; padding: 8px; border-radius: 4px; }
+  .muted { color: #777; }
+  #mergePanel:not(:empty) { border: 1px solid #06c; border-radius: 6px; padding: 8px; margin-bottom: 8px; background: #f3f8ff; }
+  .leader { font-weight: 600; }
+  #status { color: #06c; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<h1>沙漠风暴助手</h1>
+<div id="account" class="row muted"></div>
+<div id="status"></div>
+
+<section>
+  <h2>1. Settings</h2>
+  <div class="row">
+    <label>Teams / time slots (comma separated) <input id="slots" type="text" size="40"></label>
+    <label>Main members <input id="mainCount" type="number" min="0" style="width:4em"></label>
+    <label>Sub members <input id="subCount" type="number" min="0" style="width:4em"></label>
+    <label>Order R1-R3 by
+      <select id="mode">
+        <option value="attendance">last week attendance, then power</option>
+        <option value="power">power, then last week attendance</option>
+      </select>
+    </label>
+    <button id="saveSettings">Save settings</button>
+  </div>
+  <div class="muted">Main members can join 5 minutes before the battle, subs after it starts. R4/R5 are always placed first, then the best-ranked fill the main spots. Attendance: scored points last week &gt; was not assigned &gt; assigned but scored nothing.</div>
+</section>
+
+<section>
+  <h2>2. Import screenshots</h2>
+  <div class="row">
+    <select id="kind">
+      <option value="applications">1. Applications (slot + power)</option>
+      <option value="assigned">2. Team list of a stored battle (one team per upload)</option>
+      <option value="results">3. Last week's battle results (points)</option>
+    </select>
+    <label id="slotLabel">Team <select id="slot"></select></label>
+    <label id="battleLabel">Battle <select id="battle"></select></label>
+    <input id="files" type="file" accept="image/*" multiple>
+    <button id="recognize">Recognize</button>
+  </div>
+  <div id="review"></div>
+</section>
+
+<section>
+  <details id="membersBox" open>
+    <summary><h2>3. Members</h2> <span class="muted" id="count"></span></summary>
+    <div class="row" style="margin-top:8px">
+      <button id="resetWeek">Clear applications</button>
+      <button id="addMember">Add member</button>
+      <button id="saveMembers">Save members</button>
+      <button id="mergeBtn" title="Tick the same player recognised under different names">Merge selected</button>
+      <input id="filter" type="text" placeholder="Filter by name" size="16">
+    </div>
+    <div id="mergePanel"></div>
+    <table>
+      <thead><tr><th></th><th>Name</th><th>Rank</th><th>Power (M)</th><th>Applied teams (comma separated)</th><th title="From the stored team lists">Last team</th><th title="From the stored battle results">Points</th><th></th></tr></thead>
+      <tbody id="members"></tbody>
+    </table>
+  </details>
+</section>
+
+<section>
+  <h2>4. Battle history</h2>
+  <div class="muted">Each battle has its results and, once attached, its team list. Attendance is judged from the latest battle and any battle within 3 days of it ("used"): points scored = attended; on the team list but no points = no-show.</div>
+  <table><tbody id="battles"></tbody></table>
+</section>
+
+<section>
+  <h2>5. Assignment</h2>
+  <div class="row"><button id="assign">Assign</button></div>
+  <div id="result"></div>
+</section>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const RANKS = ["R1", "R2", "R3", "R4", "R5"];
+let state = { members: [], settings: {} };
+
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else el[k] = v;
+  }
+  for (const kid of kids) el.append(kid);
+  return el;
+}
+const say = (msg) => { $("status").textContent = msg; };
+async function api(path, opts = {}) {
+  const res = await fetch(path, opts);
+  if (res.status === 401) { location.reload(); throw new Error("Session expired - please log in again."); }
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || res.statusText);
+  }
+  return res.json();
+}
+const json = (method, body) => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+// Power is stored as an exact integer but shown and edited in millions (52,700,000 -> 52.7).
+const toM = (n) => ((n || 0) / 1e6).toFixed(1);
+const fromM = (v) => Math.round((parseFloat(v) || 0) * 1e6);
+const fmtM = (n) => toM(n) + "M";
+const splitList = (s) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
+function renderSettings() {
+  const s = state.settings;
+  $("slots").value = s.slots.join(", ");
+  $("mainCount").value = s.main;
+  $("subCount").value = s.sub;
+  $("mode").value = s.mode;
+  $("slot").replaceChildren(h("option", { value: "" }), ...s.slots.map((x) => h("option", { value: x, textContent: x })));
+  updateSlotPicker();
+}
+function updateSlotPicker() {
+  const kind = $("kind").value;
+  $("slotLabel").style.display = kind === "results" ? "none" : "";
+  $("battleLabel").style.display = kind === "assigned" ? "" : "none";
+  $("slot").options[0].textContent = kind === "assigned" ? "(choose)" : "(auto-detect)";
+}
+function renderBattleOptions() {
+  const keep = $("battle").value;
+  const label = (b) => `${b.battle_time}${b.roster ? ` - ${b.roster.team} list stored` : ""}`;
+  $("battle").replaceChildren(...state.battles.map((b) => h("option", { value: b.battle_time, textContent: label(b) })));
+  const open = state.battles.find((b) => !b.roster);
+  $("battle").value = state.battles.some((b) => b.battle_time === keep) ? keep : (open || state.battles[0] || {}).battle_time || "";
+}
+$("kind").onchange = updateSlotPicker;
+
+function memberRow(m) {
+  const tr = h("tr");
+  const name = h("input", { type: "text", value: m.name });
+  const rank = h("select", {}, ...RANKS.map((r) => h("option", { value: r, textContent: r })));
+  rank.value = m.rank;
+  const shownPower = toM(m.power);  // untouched values keep their exact stored number
+  const power = h("input", { type: "number", step: "0.1", min: "0", value: shownPower, style: "width:6em" });
+  const choices = h("input", { type: "text", value: m.choices.join(", ") });
+  const pick = h("input", { type: "checkbox" });
+  tr.picked = () => pick.checked;
+  tr.matches = (q) => name.value.toLowerCase().includes(q);
+  tr.read = () => ({
+    name: name.value, orig_name: m.name, rank: rank.value, power: power.value === shownPower ? (m.power || 0) : fromM(power.value),
+    choices: splitList(choices.value),
+  });
+  tr.append(
+    h("td", {}, pick), h("td", {}, name), h("td", {}, rank), h("td", {}, power, " M"), h("td", {}, choices), h("td", { class: "muted", textContent: m.last_slot ? `${m.last_slot} (${m.last_role})` : "-" }), h("td", { textContent: m.points.toLocaleString() }),
+    h("td", {}, h("button", { textContent: "x", onclick: () => { tr.remove(); updateCount(); } })),
+  );
+  return tr;
+}
+function renderMembers() {
+  $("members").replaceChildren(...state.members.map(memberRow));
+  applyFilter();
+  updateCount();
+}
+function applyFilter() {
+  const q = $("filter").value.trim().toLowerCase();
+  for (const tr of $("members").children) tr.style.display = tr.matches(q) ? "" : "none";
+}
+$("filter").oninput = applyFilter;
+
+$("mergeBtn").onclick = async () => {
+  const names = [...$("members").children].filter((tr) => tr.picked()).map((tr) => tr.read().name.trim());
+  if (names.length < 2) return say("Tick at least two members to merge.");
+  try {
+    state.members = await api("/api/members", json("PUT", { members: readMembers() }));
+  } catch (e) { return say("Save failed: " + e.message); }
+  renderMembers();
+  showMergePanel(names);
+};
+function showMergePanel(names) {
+  const final = h("input", { type: "text", value: names[0], size: 24 });
+  const keep = names.map((n, i) => h("label", { style: "margin-right:12px" },
+    h("input", { type: "radio", name: "mergeKeep", checked: i === 0, onchange: () => (final.value = n) }), " " + n));
+  const close = () => $("mergePanel").replaceChildren();
+  $("mergePanel").replaceChildren(
+    h("div", { textContent: `Merge ${names.length} members into one. The highest rank and power are kept; battle results and team lists move to the merged member.` }),
+    h("div", { class: "row", style: "margin-top:6px" }, "Keep name:", ...keep),
+    h("div", { class: "row" }, h("label", {}, "Final name ", final),
+      h("button", { textContent: "Merge", onclick: async () => {
+        try {
+          Object.assign(state, needBattles(await api("/api/members/merge", json("POST", { names, final_name: final.value }))));
+        } catch (e) { return say("Merge failed: " + e.message); }
+        close(); renderMembers(); renderBattles();
+        say(`Merged ${names.length} members into ${final.value.trim()}.`);
+      } }),
+      h("button", { textContent: "Cancel", onclick: close })));
+}
+$("membersBox").open = localStorage.getItem("membersOpen") !== "0";
+$("membersBox").addEventListener("toggle", () => localStorage.setItem("membersOpen", $("membersBox").open ? "1" : "0"));
+function updateCount() { $("count").textContent = `${$("members").children.length} members`; }
+const readMembers = () => [...$("members").children].map((tr) => tr.read());
+
+function renderBattles() {
+  const refresh = async (res) => { Object.assign(state, needBattles(await res)); renderBattles(); renderMembers(); };
+  const url = (b) => `/api/battles/${encodeURIComponent(b.battle_time)}`;
+  const rows = state.battles.map((b) => h("tr", {},
+    h("td", { textContent: b.battle_time }), h("td", { textContent: `${b.rows} scored` }),
+    h("td", { class: b.roster ? "" : "muted",
+      textContent: b.roster ? `${b.roster.team}: ${b.roster.main} main, ${b.roster.sub} sub` : "no team list" }),
+    h("td", { class: b.current ? "" : "muted", textContent: b.current ? "used for attendance" : "older" }),
+    h("td", {},
+      b.roster ? h("button", { textContent: "Clear team list", onclick: async () => {
+        if (confirm(`Clear the team list of ${b.battle_time}?`)) await refresh(api(url(b) + "/roster", { method: "DELETE" }));
+      } }) : "", " ",
+      h("button", { textContent: "Delete", onclick: async () => {
+        if (confirm(`Delete the results and team list of ${b.battle_time}?`)) await refresh(api(url(b), { method: "DELETE" }));
+      } }))));
+  $("battles").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { class: "muted", textContent: "No battle results stored yet." }))]));
+  renderBattleOptions();
+}
+
+const STALE = "The server is running an older version of the app. Restart it (uvicorn app.main:app --reload).";
+const needBattles = (res) => { if (!res || !Array.isArray(res.battles)) throw new Error(STALE); return res; };
+
+function renderAccount(me) {
+  document.title = `沙漠风暴助手 - ${me.alliance}`;
+  const cur = h("input", { type: "password", placeholder: "Current password", autocomplete: "current-password" });
+  const next = h("input", { type: "password", placeholder: "New password (8+ characters)", autocomplete: "new-password" });
+  $("account").replaceChildren(
+    h("strong", { textContent: `Alliance: ${me.alliance}` }),
+    `Signed in as ${me.username}`,
+    ...(me.is_admin ? [h("a", { href: "/admin", textContent: "Manage accounts" })] : []),
+    h("details", {}, h("summary", { textContent: "Change password" }),
+      h("div", { class: "row" }, cur, next, h("button", { textContent: "Change", onclick: async () => {
+        try {
+          await api("/api/me/password", json("POST", { current: cur.value, new: next.value }));
+          cur.value = next.value = "";
+          say("Password changed. Other devices were signed out.");
+        } catch (e) { say("Password change failed: " + e.message); }
+      } }))),
+    h("button", { textContent: "Log out", onclick: async () => {
+      await fetch("/api/logout", { method: "POST" });
+      location.reload();
+    } }));
+}
+
+async function load() {
+  renderAccount(await api("/api/me"));
+  state = needBattles(await api("/api/state"));
+  renderSettings();
+  renderMembers();
+  renderBattles();
+}
+
+$("saveSettings").onclick = async () => {
+  state.settings = await api("/api/settings", json("PUT", {
+    slots: splitList($("slots").value), main: +$("mainCount").value || 0, sub: +$("subCount").value || 0, mode: $("mode").value,
+  }));
+  renderSettings();
+  say("Settings saved.");
+};
+$("resetWeek").onclick = async () => {
+  if (!confirm("Clear the applied teams of all members? Stored battles and team lists are kept.")) return;
+  state.members = await api("/api/reset-week", { method: "POST" });
+  renderMembers();
+  say("Applications cleared.");
+};
+$("addMember").onclick = () => {
+  $("members").prepend(memberRow({ name: "", rank: "R1", power: 0, choices: [], last_slot: "", last_role: "", points: 0 }));
+  updateCount();
+};
+$("saveMembers").onclick = async () => {
+  state.members = await api("/api/members", json("PUT", { members: readMembers() }));
+  renderMembers();
+  say("Members saved.");
+};
+
+// --- OCR review ---
+let pending = { kind: "", rows: [], battle_time: "", team: "" };
+$("recognize").onclick = async () => {
+  const files = $("files").files;
+  if (!files.length) return say("Choose one or more screenshots first.");
+  const kind = $("kind").value, slot = $("slot").value;
+  const battle = $("battle").value;
+  if (kind === "assigned" && !slot) return say("Choose which team this list belongs to.");
+  if (kind === "assigned" && !battle) return say("Import the battle results first, then attach the team list to that battle.");
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  say("Recognizing...");
+  try {
+    const { rows, battle_time } = await api(`/api/ocr?kind=${kind}&slot=${encodeURIComponent(slot)}`, { method: "POST", body: fd });
+    pending = { kind, rows, battle_time: kind === "assigned" ? battle : battle_time || "", team: slot };
+    renderReview();
+    say(`Recognized ${rows.length} rows. Correct them, then click Import.`);
+  } catch (e) { say("OCR failed: " + e.message); }
+};
+
+function renderReview() {
+  const { kind, rows } = pending;
+  if (!rows.length) return $("review").replaceChildren(h("div", { class: "muted", textContent: "No rows recognized." }));
+  const valueHead = { applications: "Power (M) / teams", assigned: "Team / role / power (M)", results: "Points" }[kind];
+  const trs = rows.map((r, i) => {
+    const name = h("input", { type: "text", value: r.name, oninput: (e) => (r.name = e.target.value) });
+    const rank = h("select", { onchange: (e) => (r.rank = e.target.value) },
+      ...["", ...RANKS].map((x) => h("option", { value: x, textContent: x || "-" })));
+    rank.value = r.rank || "";
+    const val = h("td");
+    if (kind === "applications") {
+      val.append(
+        h("input", { type: "number", step: "0.1", value: toM(r.power), style: "width:6em", oninput: (e) => (r.power = fromM(e.target.value)) }), "M ",
+        h("input", { type: "text", value: r.choices.join(", "), style: "width:12em", oninput: (e) => (r.choices = splitList(e.target.value)) }));
+    } else if (kind === "assigned") {
+      const role = h("select", { onchange: (e) => (r.role = e.target.value) },
+        ...[["", "(not in team - skipped)"], ["main", "main"], ["sub", "sub"]].map(([v, t]) => h("option", { value: v, textContent: t })));
+      role.value = r.role || "";
+      val.append(
+        h("input", { type: "text", value: r.slot, style: "width:6em", oninput: (e) => (r.slot = e.target.value) }), " ", role, " ",
+        h("input", { type: "number", step: "0.1", value: toM(r.power), style: "width:6em", oninput: (e) => (r.power = fromM(e.target.value)) }), "M");
+    } else {
+      val.append(h("input", { type: "number", value: r.points, oninput: (e) => (r.points = +e.target.value || 0) }));
+    }
+    return h("tr", {}, h("td", {}, name), h("td", {}, rank), val,
+      h("td", { class: "muted", textContent: r.raw }),
+      h("td", {}, h("button", { textContent: "x", onclick: () => { rows.splice(i, 1); renderReview(); } })));
+  });
+  const rosterInfo = kind !== "assigned" ? [] : [h("div", { class: "row", textContent:
+    `Team list for ${pending.team}, attached to the battle of ${pending.battle_time}` })];
+  const battleTime = kind !== "results" ? rosterInfo : [h("div", { class: "row" },
+    h("label", {}, "Battle time ",
+      h("input", { type: "text", value: pending.battle_time, size: 22, placeholder: "2026-11-14 10:30:02",
+        oninput: (e) => (pending.battle_time = e.target.value) })),
+    h("span", { class: "muted", textContent: pending.battle_time ? "read from the screenshot" : "not detected - type it in" }))];
+  $("review").replaceChildren(
+    ...battleTime,
+    h("div", { class: "muted", textContent: `${rows.length} row${rows.length === 1 ? "" : "s"}` }),
+    h("table", {}, h("thead", {}, h("tr", {}, ...["Name", "Rank", valueHead, "OCR text", ""].map((t) => h("th", { textContent: t })))),
+      h("tbody", {}, ...trs)),
+    h("div", { class: "row", style: "margin-top:8px" },
+      h("button", { textContent: "Import into members", onclick: importRows })),
+  );
+}
+async function importRows() {
+  try {
+    Object.assign(state, needBattles(await api("/api/import", json("POST", pending))));
+  } catch (e) { return say("Import failed: " + e.message); }
+  renderMembers();
+  renderBattles();
+  pending = { kind: "", rows: [], battle_time: "", team: "" };
+  $("review").replaceChildren();
+  say("Imported. Review the members table below.");
+}
+
+// --- Assignment ---
+let lastResult = null;
+$("assign").onclick = async () => {
+  state.members = await api("/api/members", json("PUT", { members: readMembers() }));
+  lastResult = await api("/api/assign", { method: "POST" });
+  renderResult();
+  say("Assignment done.");
+};
+
+function slotText(name, group) {
+  const fmt = (title, list) => `${title} (${list.length})\n` + list.map((m, i) => `${i + 1}. ${m.name}`).join("\n");
+  return `${name}\n${fmt("Main", group.main)}\n${fmt("Sub", group.sub)}`;
+}
+function memberTable(list) {
+  return h("table", {}, h("tbody", {}, ...list.map((m, i) => h("tr", { class: /R[45]/.test(m.rank) ? "leader" : "" },
+    h("td", { textContent: i + 1 }), h("td", { textContent: m.name }), h("td", { textContent: m.rank }),
+    h("td", { textContent: fmtM(m.power) }), h("td", { class: "muted", textContent: m.attendance })))));
+}
+function renderResult() {
+  const { slots, unassigned } = lastResult;
+  const { main, sub } = state.settings;
+  const boxes = Object.entries(slots).map(([name, g]) => h("div", { class: "slot" },
+    h("div", { class: "row" },
+      h("strong", { textContent: name }),
+      h("button", { textContent: "Copy", onclick: () => { navigator.clipboard.writeText(slotText(name, g)); say(`Copied ${name}.`); } })),
+    h("div", { class: "muted", textContent: `Main ${g.main.length}/${main}` }), memberTable(g.main),
+    h("div", { class: "muted", style: "margin-top:8px", textContent: `Sub ${g.sub.length}/${sub}` }), memberTable(g.sub)));
+  const un = h("div", { class: "slot" },
+    h("strong", { textContent: `Not assigned: ${unassigned.length}` }),
+    h("table", {}, h("tbody", {}, ...unassigned.map((m) => h("tr", {},
+      h("td", { textContent: m.name }), h("td", { textContent: m.rank }),
+      h("td", { textContent: fmtM(m.power) }), h("td", { class: "muted", textContent: m.reason }))))));
+  $("result").replaceChildren(h("div", { class: "slots" }, ...boxes, un));
+}
+
+load().catch((e) => say("Load failed: " + e.message));
+</script>
+</body>
+</html>

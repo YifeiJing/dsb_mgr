@@ -1,0 +1,12 @@
+.venv/
+.git/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.db
+*.db-journal
+tests/
+Dockerfile
+.dockerignore
+requirements-dev.txt
+README.md

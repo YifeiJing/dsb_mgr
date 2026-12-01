@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>沙漠风暴助手</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0 auto; max-width: 340px; padding: 64px 16px; color: #222; }
+  label { display: block; margin-bottom: 10px; }
+  input { font: inherit; padding: 6px; width: 100%; box-sizing: border-box; }
+  button { font: inherit; padding: 6px 16px; cursor: pointer; }
+  #error { color: #b00; min-height: 1.3em; margin-bottom: 8px; }
+  #setup { color: #555; background: #f6f6f6; border-radius: 6px; padding: 8px; margin-top: 16px; }
+  code { word-break: break-all; }
+</style>
+</head>
+<body>
+<h1>沙漠风暴助手</h1>
+<form id="form">
+  <label>Username <input id="username" autocomplete="username" autofocus required></label>
+  <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+  <div id="error"></div>
+  <button>Log in</button>
+</form>
+<div id="setup" hidden>
+  No accounts exist yet. Create the first admin on the server:<br>
+  <code>.venv/bin/python -m app.manage add-user YOUR_NAME --admin</code>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+fetch("/api/auth/info").then((r) => r.json()).then((d) => { $("setup").hidden = d.has_users; });
+$("form").onsubmit = async (e) => {
+  e.preventDefault();
+  $("error").textContent = "";
+  const res = await fetch("/api/login", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: $("username").value, password: $("password").value }),
+  });
+  if (res.ok) return location.reload();
+  $("error").textContent = (await res.json().catch(() => ({}))).detail || "Login failed.";
+  $("password").value = "";
+};
+</script>
+</body>
+</html>

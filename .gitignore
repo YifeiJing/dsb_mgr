@@ -1,0 +1,9 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.db
+.pytest_cache/
+._*
+tests/viber_image_*.jpg
+tests/data
