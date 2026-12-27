@@ -13,6 +13,7 @@ SCALE = 2  # extra upscaling before OCR
 # Nothing here depends on the screenshot's height or aspect ratio: vertical positions are always found from content.
 COLUMNS = {  # (left, right) of the name/number column; cropping out avatars, medals and icons removes OCR noise
     "applications": (0.21, 0.56),
+    "last_week": (0.21, 0.56),  # last week's applications: same screen, recorded into the history instead
     "assigned": (0.21, 0.66),
     "results": (0.38, 1.0),
 }
@@ -24,12 +25,14 @@ REQUEST_TAG_X = (0.75, 0.97)  # where the red "請求出戰" tag sits
 
 BATTLE_TIME_RE = re.compile(r"(\d{4})\D(\d{2})\D(\d{2})\D*(\d{2})\D(\d{2})\D(\d{2})")
 BANNER_RE = re.compile(r"(\d{4})\D(\d{2})\D(\d{2})\D*(\d{1,2})\D(\d{2})")  # separators vary; rec may drop spaces
+BANNER_RE_LAZY = re.compile(r"(\d{4})\D(\d{1,2}?)\D(\d{1,2}?)\D*(\d{1,2})\D(\d{2})")  # a dropped space can merge day and hour
 POWER_RE = re.compile(r"(?<![A-Za-z])(\d[\d,.]*)\s*([KMB])(?![A-Za-z])", re.I)  # icons after the number are OCR'd as stray characters
 POWER_LABEL_RE = re.compile(r"力\s*[:：]\s*(.*)$")  # "英雄總戰鬥力: 52.7M"
 DIGIT_FIXES = str.maketrans("zZOolI|S", "22001115")  # letters OCR commonly returns for digits
 NUMERALS = str.maketrans("一二三四五", "12345")  # rank badges occasionally come back as CJK digits
 SCORE_RE = re.compile(r"^\d[\d,\s]*$")
 TAG_RE = re.compile(r"^\s*[\[\(【]\s*[A-Za-z0-9]{1,6}\s*[\]\)】][\}\]\s]*")
+TAG_TEXT_RE = re.compile(r"請求出戰|請求|出戰")
 SUFFIX = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}
 
 Line = tuple[str, float | None]  # (text, y pixel in the normalised screenshot)
@@ -145,8 +148,23 @@ def is_request_red(p: tuple) -> bool:
     return p[0] > 190 and p[1] < 90 and p[2] < 110
 
 
+def _ocr_request_tags(img: Image.Image) -> list[tuple[int, int]]:
+    """The 請求出戰 tags found by reading their text - the fallback for photos whose colours are washed out."""
+    w = img.width
+    res = recognize(prep(img))
+    tags = []
+    for box, (text, score) in zip(res.boxes if res.boxes is not None else [], texts(res)):
+        if score < 0.5 or not TAG_TEXT_RE.search(text):
+            continue
+        y0, y1 = int(box[:, 1].min() / SCALE), int(box[:, 1].max() / SCALE)
+        if 0.02 * w <= y1 - y0 <= 0.06 * w:  # a small box, not the big request button
+            tags.append((y0, y1))
+    return tags
+
+
 def find_request_tags(img: Image.Image) -> list[tuple[int, int]]:
     """(top, bottom) of each red "請求出戰" tag: a wide red box on the right of a card. Round red icons don't qualify."""
+    tags = []
     w, h = img.size
     x0 = int(REQUEST_TAG_X[0] * w)
     region = img.crop((x0, 0, int(REQUEST_TAG_X[1] * w), h))
@@ -155,7 +173,7 @@ def find_request_tags(img: Image.Image) -> list[tuple[int, int]]:
     for y in range(region.height):
         xs = [x for x in range(0, region.width, 2) if is_request_red(px[x, y])]
         rows.append((min(xs), max(xs)) if len(xs) * 2 >= 0.01 * w else None)  # the tag is mostly white text, so only a little red per row
-    tags, start = [], None
+    start = None
     for y, row in enumerate([*rows, None]):
         if row and start is None:
             start = y
@@ -165,25 +183,36 @@ def find_request_tags(img: Image.Image) -> list[tuple[int, int]]:
             if 0.02 * w <= height <= 0.08 * w and width >= 1.8 * height:
                 tags.append((start, y))
             start = None
-    return tags
+    return tags or _ocr_request_tags(img)  # a photo can wash the red out; the tag text survives
+
+
+def _banner_time(t: str) -> str:
+    """The banner's datetime from the recognised text, validated (a dropped space can merge the day and hour)."""
+    for regex in (BANNER_RE, BANNER_RE_LAZY):
+        m = regex.search(t)
+        if m and 1 <= int(m[2]) <= 12 and 1 <= int(m[3]) <= 31 and int(m[4]) <= 23:
+            return f"{m[1]}-{m[2]}-{m[3]} {int(m[4]):02d}:{m[5]}"
+    return ""
 
 
 def read_banner(img: Image.Image, tag_top: int) -> str:
     """Date and start time ('2026-11-21 09:00') from the coloured banner just above a request tag.
 
     Only the banner's white text pixels are kept, so the banner colour (it changes per slot) doesn't matter.
+    A shadowed photo is read with the contrast stretched first.
     """
     w = img.width
     crop = img.crop((int(0.07 * w), max(0, int(tag_top - 0.052 * w)), int(0.95 * w), int(tag_top + 0.003 * w)))
     r, g, b = crop.split()
     brightest_floor = ImageChops.darker(ImageChops.darker(r, g), b)  # white stays bright, colours drop out
-    for threshold in (230, 215):
-        text = brightest_floor.point(lambda v: 0 if v > threshold else 255)
+    for threshold in (None, 230, 215):  # None: stretch the contrast (for shadowed photos); then the fixed cuts
+        text = ImageOps.autocontrast(brightest_floor) if threshold is None else \
+            brightest_floor.point(lambda v: 0 if v > threshold else 255)
         text = text.resize((text.width * 3, text.height * 3), Image.LANCZOS)
         for t, _ in texts(recognize(text.convert("RGB"), det=False)):
-            m = BANNER_RE.search(t.translate(DIGIT_FIXES))
-            if m:
-                return f"{m[1]}-{m[2]}-{m[3]} {int(m[4]):02d}:{m[5]}"
+            label = _banner_time(t.translate(DIGIT_FIXES))
+            if label:
+                return label
     return ""
 
 

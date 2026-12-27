@@ -9,8 +9,7 @@ A = "TestAlliance"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import auth, manage, ocr, store  # noqa: E402
-from app.assign import Member, assign, attendance_score  # noqa: E402
+from app import auth, manage, ocr, policy, sheets, store  # noqa: E402
 from app.main import app  # noqa: E402
 
 
@@ -27,34 +26,224 @@ def login_client(username="admin1", password="correct horse", is_admin=True, all
     return c
 
 
-def test_leaders_first_then_attendance_then_power():
-    members = [Member(f"low{i}", "R1", power=i, attendance=0, choices=["A"]) for i in range(5)]
-    members += [Member("att", "R2", power=1, attendance=3, choices=["A"])]
-    members += [Member("boss", "R5", power=1, attendance=0, choices=["A"])]
-    result, un = assign(members, ["A"], capacity=3)
-    assert [m.name for m in result["A"]] == ["boss", "att", "low4"]
-    assert len(un) == 4 and all(r == "all chosen slots full" for _, r in un)
+# ---------- roster policy ----------
+
+SLOTS = ["A", "B"]
 
 
-def test_power_mode_and_fallback_choice():
-    members = [
-        Member("weak", "R1", power=1, attendance=9, choices=["A", "B"]),
-        Member("strong", "R1", power=9, attendance=0, choices=["A", "B"]),
-    ]
-    result, _ = assign(members, ["A", "B"], capacity=1, mode="power")
-    assert [m.name for m in result["A"]] == ["strong"]
-    assert [m.name for m in result["B"]] == ["weak"]
+def mem(name, rank="R3", power=0, choices=None, vs=0):
+    return {"name": name, "rank": rank, "power": power, "choices": choices or [], "vs_score": vs}
 
 
-def test_unknown_slot_is_unassigned():
-    result, un = assign([Member("x", choices=["Z"])], ["A"])
-    assert un[0][1] == "no valid slot choice"
+def hist(name, choices=None, played="", vs=0, mark=None):
+    return {name: {"choices": choices or [], "played": played, "vs_score": vs, "mark": mark}}
 
 
-def test_attendance_score():
-    assert attendance_score("Slot 1", 500) == 2
-    assert attendance_score("", 0) == 1
-    assert attendance_score("Slot 1", 0) == 0
+def test_low_traffic_puts_everyone_on_main():
+    members = [mem(f"m{i:02d}", choices=["A"]) for i in range(15)] + [mem("lead", "R4", choices=["A"])]
+    result, un = policy.assign(members, SLOTS)
+    assert [m["name"] for m in result["A"]["main"]] == ["lead", *[f"m{i:02d}" for i in range(15)]]
+    assert result["A"]["main"][0]["spot"] == "merit"  # the leader
+    assert sum(1 for m in result["A"]["main"] if m["spot"] == "merit") == 12
+    assert result["A"]["sub"] == [] and un == []
+
+
+def test_merit_spots_with_leaders_and_vs_pass_down():
+    members = [mem("lead", "R4", power=1, choices=["A"]),
+               *[mem(f"p{i}", power=100 - i, choices=["A"]) for i in range(6)],  # the top-6 power
+               *[mem(f"v{i}", power=1, vs=90 - i, choices=["A"]) for i in range(7)],  # VS: 6 spots, one passes to the next
+               *[mem(f"f{i:02d}", power=1, choices=["A"]) for i in range(10)]]  # rotation fodder, 24 sign-ups total
+    history = {**hist("v5", [], vs=85), **hist("v6", [], vs=84)}  # the rotation tie-break uses last week's VS
+    result, un = policy.assign(members, SLOTS, history)
+    merit = [m["name"] for m in result["A"]["main"] if m["spot"] == "merit"]
+    assert merit == ["lead", "p0", "p1", "p2", "p3", "p4", "p5", "v0", "v1", "v2", "v3", "v4"]  # 12: leader shrinks 6/6 to 6/5
+    assert [m["name"] for m in result["A"]["main"][12:]] == ["v5", "v6", "f00", "f01", "f02", "f03", "f04", "f05"]
+    assert [m["name"] for m in result["A"]["sub"]] == ["f06", "f07", "f08", "f09"]
+    assert un == []
+
+
+def test_rotation_tiers_and_vs_tiebreak():
+    # 12 merit + 9 rotation candidates = 21 sign-ups: the 8 rotation spots go by tier, then previous VS
+    merit = [*[mem(f"p{i}", power=100, choices=["A"]) for i in range(6)],
+             *[mem(f"v{i}", vs=100, choices=["A"]) for i in range(6)]]
+    history = {**hist("t1a", ["A"], vs=10), **hist("t1b", ["A"], vs=20), **hist("t2a", ["A"], vs=5),
+               **hist("t2b", ["A"]), **hist("t2c", ["A"]), **hist("t2d", ["A"]), **hist("t2e", ["A"]),
+               **hist("t2f", ["A"]), **hist("t3a", ["A"], played="main", vs=50)}
+    members = merit + [mem(n, choices=["A"]) for n in ("t1a", "t1b", "t2a", "t2b", "t2c", "t2d", "t2e", "t2f", "t3a")]
+    result, un = policy.assign(members, SLOTS, history)
+    rotation = [m["name"] for m in result["A"]["main"] if m["spot"] == "rotation"]
+    assert rotation == ["t1b", "t1a", "t2a", "t2b", "t2c", "t2d", "t2e", "t2f"]  # tier 3 is last despite the top VS
+    assert [m["name"] for m in result["A"]["sub"]] == ["t3a"]
+    assert un == []
+
+
+def test_both_players_are_split_to_balance_the_teams():
+    members = [mem("a1", power=50, choices=["A"]), mem("a2", power=50, choices=["A"]),
+               *[mem(f"b{i}", power=50, choices=["B"]) for i in range(1, 5)],
+               mem("x1", power=90, choices=["A", "B"]), mem("x2", power=80, choices=["A", "B"]),
+               mem("x3", power=70, choices=["A", "B"])]
+    result, un = policy.assign(members, SLOTS)
+    assert [m["name"] for m in result["A"]["main"]] == ["a1", "a2", "x1", "x2"]
+    assert [m["name"] for m in result["B"]["main"]] == ["b1", "b2", "b3", "b4", "x3"]
+    assert result["A"]["sub"] == [] and result["B"]["sub"] == [] and un == []
+
+
+def test_no_show_suspends_rotation_players_but_not_leaders():
+    history = {**hist("bad", ["A"], mark="no_show"), **hist("lead", ["A"], mark="no_show")}
+    members = [mem("bad", choices=["A"]), mem("lead", "R4", choices=["A"]),
+               *[mem(f"m{i:02d}", choices=["A"]) for i in range(10)]]
+    result, un = policy.assign(members, SLOTS, history)
+    assert [m["name"] for m in result["A"]["main"]] == ["lead", *[f"m{i:02d}" for i in range(10)]]
+    assert [(m["name"], m["reason"]) for m in un] == [("bad", "suspended one week for a no-show")]
+
+
+def test_tier_and_excused_keep_priority():
+    assert policy.tier(mem("m"), {}) == (2, 0)
+    assert policy.tier(mem("m"), hist("m", ["A"], vs=7)) == (1, 7)
+    assert policy.tier(mem("m"), hist("m", [], vs=7)) == (2, 7)
+    assert policy.tier(mem("m"), hist("m", [], played="main", vs=7)) == (3, 7)
+    assert policy.tier(mem("m"), hist("m", [], played="sub", vs=7)) == (3, 7)  # assigned as a sub: back of the queue
+    assert policy.tier(mem("m"), hist("m", ["A"], vs=7, mark="no_show")) == (3, 7)
+    assert policy.tier(mem("m"), hist("m", ["A"], vs=9, mark="excused")) == (1, 9)  # an excused absence keeps priority
+    # a team list recorded after the snapshot still counts as being on the list
+    assert policy.tier({**mem("m"), "last_role": "sub"}, {}) == (3, 0)
+    assert policy.tier({**mem("m"), "last_role": "main"}, hist("m", [])) == (3, 0)
+
+
+def test_merge_carries_the_last_weeks_history():
+    store.save_members(A, [{"name": "xc Ip", "choices": ["B"]}, {"name": "xc lp", "choices": ["A"]}])
+    store.rollover(A, store.get_members(A))
+    with store.connect() as con:
+        con.execute("UPDATE weeks SET played = 'sub' WHERE alliance = ? AND name = 'xc Ip'", (A,))
+    store.merge_members(A, ["xc Ip", "xc lp"], "xc lp")
+    week = store.last_week(A)
+    assert week["xc lp"]["played"] == "sub"  # the roster role follows the merge
+    assert week["xc lp"]["choices"] == ["A", "B"]
+    assert policy.tier(mem("xc lp"), week) == (3, 0)  # so the merged member lands at the back of the rotation
+
+
+def test_rollover_snapshots_once_per_week_and_clears():
+    store.save_members(A, [{"name": "Alice", "choices": ["A"], "vs_score": 123, "mark": "no_show"}])
+    cleared = store.rollover(A, store.get_members(A))
+    assert (cleared[0]["choices"], cleared[0]["vs_score"], cleared[0]["mark"]) == ([], 0, None)
+    assert store.last_week(A)["Alice"] == {"choices": ["A"], "played": "", "vs_score": 123, "mark": "no_show"}
+    store.save_members(A, [{"name": "Alice", "choices": ["B"], "vs_score": 999}])  # a second run this week
+    store.rollover(A, store.get_members(A))
+    assert store.last_week(A)["Alice"]["vs_score"] == 123  # the first snapshot wins
+
+
+def test_first_manual_save_of_a_new_week_records_the_old_applications(monkeypatch):
+    from datetime import datetime as RealDatetime
+
+    class Fake(RealDatetime):
+        now_week = RealDatetime(2026, 12, 8)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.now_week
+
+    monkeypatch.setattr(store, "datetime", Fake)
+    c = login_client()
+    c.put("/api/members", json={"members": [{"name": "Alice", "choices": ["A"], "vs_score": 50}]})
+    Fake.now_week = RealDatetime(2026, 12, 15)  # the next week: Alice re-applies by hand
+    c.put("/api/members", json={"members": [{"name": "Alice", "choices": ["B"], "vs_score": 20}]})
+    assert store.last_week(A)["Alice"]["choices"] == ["A"]  # last week's application is recorded
+    assert store.last_week(A)["Alice"]["vs_score"] == 50
+    c.put("/api/members", json={"members": [{"name": "Alice", "choices": ["A", "B"], "vs_score": 30}]})
+    assert store.last_week(A)["Alice"]["choices"] == ["A"]  # a later save in the same week keeps the first snapshot
+
+
+def test_last_choices_shown_and_editable():
+    store.save_members(A, [{"name": "Alice", "choices": ["A"]}])
+    store.rollover(A, store.get_members(A))
+    m = store.get_members(A)[0]
+    assert m["last_choices"] == ["A"]  # filled from the history snapshot
+    store.save_members(A, [{**m, "last_choices": ["B"]}])  # corrected by hand
+    assert store.last_week(A)["Alice"]["choices"] == ["B"]
+    assert store.get_members(A)[0]["last_choices"] == ["B"]
+    store.save_members(A, [{**m, "last_choices": []}])  # cleared by hand
+    assert store.last_week(A)["Alice"]["choices"] == []
+
+
+def test_untouched_last_choices_do_not_create_history_rows():
+    store.save_members(A, [{"name": "Alice", "choices": ["A"]}])
+    m = store.get_members(A)[0]
+    assert m["last_choices"] == []  # no snapshot yet
+    store.save_members(A, [m])  # the page sends the shown cell
+    assert store.last_week(A) == {}  # no phantom history row
+
+
+def test_import_last_week_applications_fills_the_snapshot():
+    # the week rolled over without any applications recorded: everyone's snapshot has empty choices
+    store.import_results(A, "2026-11-28 10:30:02", [{"name": "Alice", "points": 50}])
+    store.import_roster(A, "2026-11-28 10:30:02", "A", [{"name": "Alice", "role": "main"}])
+    store.save_members(A, [{"name": "Alice"}, {"name": "Bob"}])
+    store.rollover(A, store.get_members(A))
+    assert store.last_week(A)["Alice"]["choices"] == []
+    # the finished week's applications screenshot arrives late
+    store.import_last_week_applications(A, [{"name": "Alice", "choices": ["A"]},
+                                            {"name": "Carole", "choices": ["B"]}])
+    week = store.last_week(A)
+    assert week["Alice"]["choices"] == ["A"] and week["Alice"]["played"] == "main"  # only the choices are filled
+    assert week["Carole"]["choices"] == ["B"]  # a new name gets a history row and becomes a member
+    assert week["Bob"]["choices"] == []  # untouched rows keep their state
+    assert any(m["name"] == "Carole" for m in store.get_members(A))
+
+
+def test_last_week_import_endpoint(monkeypatch):
+    c = login_client()
+    c.put("/api/members", json={"members": [{"name": "Alice", "choices": ["A"]}]})
+    store.rollover(A, store.get_members(A))  # the snapshot already has Alice's choice, but Bob's is missing
+    r = c.post("/api/import", json={"kind": "last_week", "rows": [{"name": "Bob", "choices": ["B"]}]})
+    assert r.status_code == 200
+    assert store.last_week(A)["Bob"]["choices"] == ["B"]
+
+
+def test_assign_endpoint_and_marks_roundtrip():
+    c = login_client()
+    c.put("/api/settings", json={"slots": ["A", "B"]})
+    c.put("/api/members", json={"members": [
+        {"name": "boss", "rank": "R5", "power": 1, "choices": ["A"]},
+        *[{"name": f"m{i}", "rank": "R3", "power": 1, "choices": ["A"]} for i in range(5)],
+    ]})
+    r = c.post("/api/assign").json()
+    assert [m["name"] for m in r["slots"]["A"]["main"]] == ["boss", "m0", "m1", "m2", "m3", "m4"]
+    assert r["slots"]["A"]["main"][0]["spot"] == "merit" and r["unassigned"] == []
+    # marking a no-show saves through the members endpoint and survives a reload
+    members = c.get("/api/state").json()["members"]
+    next(m for m in members if m["name"] == "boss")["mark"] = "no_show"
+    c.put("/api/members", json={"members": members})
+    assert next(m for m in c.get("/api/state").json()["members"] if m["name"] == "boss")["mark"] == "no_show"
+
+
+def test_policy_end_to_end_scenario():
+    # last week: bob and dave played main; alice signed up but was benched; carol and dave no-showed
+    store.import_results(A, "2026-11-28 10:30:02", [{"name": "bob", "points": 100}, {"name": "dave", "points": 50},
+                                                     {"name": "eve", "points": 30}])
+    store.import_roster(A, "2026-11-28 10:30:02", "A", [{"name": "bob", "role": "main"}, {"name": "dave", "role": "main"}])
+    members = store.get_members(A)
+    next(m for m in members if m["name"] == "dave")["mark"] = "no_show"
+    members += [{"name": "alice", "rank": "R3", "power": 10_000_000, "choices": ["A"], "vs_score": 900},
+                {"name": "carol", "rank": "R3", "power": 5_000_000, "choices": ["A"], "vs_score": 0, "mark": "no_show"}]
+    store.save_members(A, members)
+    store.rollover(A, store.get_members(A))  # the new week's applications import snapshots the week above
+    store.save_members(A, [
+        {"name": "alice", "rank": "R3", "power": 10_000_000, "choices": ["A"], "vs_score": 900},
+        {"name": "bob", "rank": "R3", "power": 20_000_000, "choices": ["A"], "vs_score": 400},
+        {"name": "carol", "rank": "R3", "power": 5_000_000, "choices": ["A"], "vs_score": 0},
+        {"name": "dave", "rank": "R4", "power": 30_000_000, "choices": ["A"], "vs_score": 0},
+        {"name": "eve", "rank": "R3", "power": 1_000_000, "choices": ["A"], "vs_score": 0},
+        {"name": "finn", "rank": "R3", "power": 1_000_000, "choices": ["A", "B"], "vs_score": 700},
+        *[{"name": f"f{i:02d}", "rank": "R3", "power": 2_000_000, "choices": ["A"], "vs_score": 0} for i in range(18)],
+    ])
+    result, un = policy.assign(store.get_members(A), ["A", "B"], store.last_week(A))
+    a_main = result["A"]["main"]
+    assert [(m["name"], m["reason"]) for m in un] == [("carol", "suspended one week for a no-show")]
+    merit = [m["name"] for m in a_main if m["spot"] == "merit"]
+    assert len(merit) == 12 and "bob" in merit and "alice" in merit and "dave" not in merit
+    assert a_main[-1]["spot"] == "rotation"
+    assert result["A"]["sub"][-1]["name"] == "dave"  # the no-show leader misses main and is at the back of the subs
+    assert [m["name"] for m in result["B"]["main"]] == ["finn"]  # the Both sign-up fills the empty team
 
 
 RESULTS_TEXT = """[DGET]猪突猛进ing
@@ -148,9 +337,108 @@ def test_import_applications_and_reset():
     members = []
     store.import_applications(members, [{"name": "Alexander", "power": 5, "choices": ["Team A"]}])
     store.import_applications(members, [{"name": "Alexandsr", "power": 0, "choices": ["Team B", "Team A"]}])
-    assert members == [{"name": "Alexander", "rank": "R1", "power": 5, "choices": ["Team A", "Team B"]}]
+    # names match exactly, so the typo'd name becomes a separate member (merged by hand later)
+    assert members == [{"name": "Alexander", "rank": "R1", "power": 5, "choices": ["Team A"]},
+                       {"name": "Alexandsr", "rank": "R1", "power": 0, "choices": ["Team B", "Team A"]}]
     store.reset_week(members)
     assert members[0]["choices"] == []
+
+
+# ---------- Google Sheets export ----------
+
+def test_sheets_tabs_filter_and_sort():
+    members = [
+        mem("r5", "R5", power=10_000_000, choices=["A"]),
+        mem("r4", "R4", power=20_000_000, choices=["A"]),
+        *[mem(f"p{i}", power=100_000_000 - i * 1_000_000, choices=["A"]) for i in range(6)],  # the power picks
+        *[mem(f"v{i}", power=1_000_000, vs=90 - i, choices=["A"]) for i in range(6)],  # the VS picks
+        {**mem("g1", power=50_000_000, choices=["A"]), "last_choices": ["A"]},  # applied, no team
+        mem("g2", power=40_000_000, choices=["A"]),                            # no last application
+        {**mem("g3", power=30_000_000, choices=["A"]), "last_slot": "B", "last_role": "main", "points": 100},
+        {**mem("g4", power=20_000_000, choices=["A"]), "last_slot": "B", "last_role": "sub", "points": 0},
+        mem("none", "R5", power=99_000_000, choices=[]),  # not applying: excluded everywhere
+    ]
+    tabs, merits = sheets.build_sheets(members, ["A", "B"], {})
+    assert tabs["A only"][0] == ["Name", "Rank", "Power (M)", "VS score", "Applied team", "Last applied team",
+                                 "Last team", "Points"]
+    # R5/R4 on top; N = 12 - 2 = 10: the top-5 power and top-5 VS; then the rotation groups, each by power
+    assert [r[0] for r in tabs["A only"][1:]] == \
+        ["r5", "r4", "p0", "p1", "p2", "p3", "p4", "v0", "v1", "v2", "v3", "v4",
+         "g1", "p5", "g2", "v5", "g3", "g4"]
+    assert merits["A only"] == {"p0", "p1", "p2", "p3", "p4", "v0", "v1", "v2", "v3", "v4"}
+    assert sheets.ranges_for(tabs["A only"], merits["A only"]) == \
+        [f"A{i}:H{i}" for i in range(4, 14)]  # the merit rows (after the two leaders) get the light blue fill
+    assert tabs["A only"][1] == ["r5", "R5", 10.0, 0, "A", "", "", "-"]  # the unified columns
+    assert tabs["A only"][17] == ["g3", "R3", 30.0, 0, "A", "", "B (main)", 100]
+    assert tabs["A only"][18] == ["g4", "R3", 20.0, 0, "A", "", "B (sub)", 0]
+    assert tabs["B only"][1:] == [] and tabs["A & B"][1:] == []
+    # the not-on-the-list tab: no merit split, leaders then the groups (no one has a last team here)
+    assert [r[0] for r in tabs["Not on last week's list"][1:]] == \
+        ["r5", "r4", "g1", "p0", "p1", "p2", "p3", "p4", "p5", "g2", "v0", "v1", "v2", "v3", "v4", "v5"]
+
+
+def test_settings_keep_the_sheet_id():
+    store.save_settings(A, {"slots": ["A"], "sheet": "  1Abc_123  "})
+    assert store.get_settings(A)["sheet"] == "1Abc_123"
+
+
+def test_sheets_endpoint(monkeypatch):
+    c = login_client()
+    assert c.post("/api/export-sheets").status_code == 422  # no spreadsheet configured yet
+    c.put("/api/settings", json={"slots": ["A"], "sheet": "1Abc_123"})
+    monkeypatch.setattr(sheets, "export_members",
+                        lambda alliance: {"url": "https://docs.google.com/x", "count": 3})
+    r = c.post("/api/export-sheets")
+    assert r.status_code == 200 and r.json() == {"url": "https://docs.google.com/x", "count": 3}
+
+
+def test_members_raw_sheet():
+    members = [{**mem("r4a", "R4", power=81_900_000, choices=["A"]), "vs_score": 12, "points": 100,
+                "last_slot": "B", "last_role": "sub", "last_choices": ["A"]},
+               mem("plain", "R2", choices=[])]
+    rows = sheets.build_raw_rows(members)
+    assert rows[0] == ["Name", "Rank", "Power (M)", "VS score", "Applied teams", "Last applied teams",
+                       "Last team", "Last role", "Points"]
+    assert rows[1] == ["r4a", "R4", 81.9, 12, "A", "A", "B", "sub", 100]
+    assert rows[2] == ["plain", "R2", 0.0, 0, "", "", "", "", ""]
+
+
+def test_no_show_rows_are_marked_red():
+    rows = [["Name", "Rank", "Power (M)", "Applied team", "Last team", "Points"],
+            ["absent", "R3", 5.0, "A", "B (sub)", ""],      # on the list, no points -> red
+            ["scored", "R3", 6.0, "A", "B (main)", 100],    # on the list, scored -> not red
+            ["zero", "R3", 7.0, "A", "B (main)", 0],        # on the list, scored nothing -> red
+            ["newbie", "R3", 8.0, "A", "", ""]]             # not on the list -> not red
+    by_name = {"absent": {"last_role": "sub", "points": None},
+               "scored": {"last_role": "main", "points": 100},
+               "zero": {"last_role": "main", "points": 0},
+               "newbie": {"last_role": "", "points": None}}
+    assert sheets.no_show_ranges(rows, by_name) == ["A2:F2", "A4:F4"]
+
+
+def test_assign_sheets_rows():
+    history = {**hist("lead", ["A"]), **hist("sub1", ["B"])}
+    group = {"main": [{**mem("lead", "R4", power=50_000_000, choices=["A"]), "spot": "merit"},
+                      {**mem("rot", "R3", power=10_000_000, choices=["A"]), "spot": "rotation", "points": 100}],
+             "sub": [mem("sub1", "R3", power=5_000_000, choices=["A"])]}
+    rows = sheets.build_assign_rows(group, history)
+    assert rows[0] == ["Name", "Power (M)", "Merit or rotation", "Last applied team", "Current applied team",
+                       "Last points"]
+    assert rows[1] == ["lead", 50.0, "merit", "A", "A", "-"]
+    assert rows[2] == ["rot", 10.0, "rotation", "", "A", 100]
+    assert rows[3] == ["sub1", 5.0, "rotation", "B", "A", "-"]  # subs are rotation spots
+    assert rows[4] == ["Total (main)", 60.0, "", "", "", ""]
+    assert rows[5] == ["Total (sub)", 5.0, "", "", "", ""]
+
+
+def test_assign_sheets_endpoint(monkeypatch):
+    c = login_client()
+    assert c.post("/api/export-assign-sheets").status_code == 422  # no spreadsheet configured yet
+    c.put("/api/settings", json={"slots": ["A"], "sheet": "1Abc_123"})
+    monkeypatch.setattr(sheets, "export_assign",
+                        lambda alliance: {"url": "https://docs.google.com/x", "count": 42})
+    r = c.post("/api/export-assign-sheets")
+    assert r.status_code == 200 and r.json() == {"url": "https://docs.google.com/x", "count": 42}
 
 
 def test_battle_time_parsed_from_footer():
@@ -176,7 +464,93 @@ def test_results_are_stored_with_battle_time_and_window():
     store.import_results(A, "2026-11-14 10:30:02", [{"name": "Alice", "points": 120}])  # re-import replaces
     assert {m["name"]: m["points"] for m in store.get_members(A)}["Alice"] == 120
     store.delete_battle(A, "2026-11-14 22:30:02")
-    assert {m["name"]: m["points"] for m in store.get_members(A)}["Carol"] == 0
+    assert {m["name"]: m["points"] for m in store.get_members(A)}["Carol"] is None  # no longer in any battle
+
+
+def test_zero_points_stay_zero_but_missing_results_are_none():
+    store.import_results(A, "2026-11-14 10:30:02", [{"name": "Scored", "points": 100}, {"name": "Zero", "points": 0}])
+    store.save_members(A, store.get_members(A) + [{"name": "Absent"}])
+    points = {m["name"]: m["points"] for m in store.get_members(A)}
+    assert points == {"Scored": 100, "Zero": 0, "Absent": None}
+
+
+def test_last_team_override_wins_and_clears():
+    store.import_results(A, "2026-11-14 10:30:02", [{"name": "Alice", "points": 100}])
+    store.import_roster(A, "2026-11-14 10:30:02", "Team B", [{"name": "Alice", "role": "main"}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("Team B", "main")  # derived from the team list
+    store.save_members(A, [{"name": "Alice", "last_slot": "Team A", "last_role": "sub"}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("Team A", "sub")  # a manual value wins
+    store.save_members(A, [{"name": "Alice", "last_slot": "", "last_role": ""}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("", "")  # cleared by hand, not filled in again
+    store.save_members(A, [{"name": "Alice"}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("", "")  # the manual change corrected the stored team list
+
+
+def test_manual_last_team_fills_the_latest_battle_roster():
+    store.import_results(A, "2026-12-05 10:30:02", [{"name": "Alice", "points": 100}])
+    store.save_members(A, [{"name": "Alice", "last_slot": "Team B", "last_role": "main"},
+                           {"name": "Bob", "last_slot": "Team B", "last_role": "sub"},
+                           {"name": "Carol"}])  # untouched: no roster row
+    assert store.get_battles(A)[0]["roster"] == {"team": "Team B", "main": 1, "sub": 1}
+    store.save_members(A, store.get_members(A))  # a plain save keeps the filled-in list
+    assert store.get_battles(A)[0]["roster"] == {"team": "Team B", "main": 1, "sub": 1}
+    # clearing a member's team removes their row from the list
+    alice = [m for m in store.get_members(A) if m["name"] == "Alice"]
+    store.save_members(A, [{**alice[0], "last_slot": "", "last_role": ""}])
+    assert store.get_battles(A)[0]["roster"] == {"team": "Team B", "main": 0, "sub": 1}
+
+
+def test_manual_last_team_without_a_battle_is_kept_quietly():
+    store.save_members(A, [{"name": "Alice", "last_slot": "X", "last_role": "main"}])
+    assert store.get_battles(A) == []  # no battle to attach the list to
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("X", "main")  # the manual value itself is kept
+
+
+def test_saving_shown_cells_does_not_freeze_the_derived_team():
+    store.import_results(A, "2026-11-14 10:30:02", [{"name": "Alice", "points": 100}])
+    store.import_roster(A, "2026-11-14 10:30:02", "Team B", [{"name": "Alice", "role": "main"}])
+    store.save_members(A, store.get_members(A))  # the page sends every shown cell on each save
+    store.delete_battle(A, "2026-11-14 10:30:02")
+    store.import_results(A, "2026-11-14 22:30:02", [{"name": "Alice", "points": 10}])
+    store.import_roster(A, "2026-11-14 22:30:02", "Team A", [{"name": "Alice", "role": "sub"}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("Team A", "sub")  # still derived, not frozen
+
+
+def test_imports_replace_manual_last_team():
+    store.import_results(A, "2026-11-14 10:30:02", [{"name": "Alice", "points": 100}])
+    store.save_members(A, [{"name": "Alice", "last_slot": "Team B", "last_role": "main"}])
+    store.import_roster(A, "2026-11-14 10:30:02", "Team A", [{"name": "Alice", "role": "sub"}])
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("Team A", "sub")  # the import brought fresh data
+
+
+def test_merge_keeps_a_manual_last_team():
+    store.save_members(A, [{"name": "a1", "last_slot": "Team B", "last_role": "main"}, {"name": "a2"}])
+    store.merge_members(A, ["a1", "a2"], "a1")
+    m = store.get_members(A)[0]
+    assert (m["last_slot"], m["last_role"]) == ("Team B", "main")
+
+
+def test_existing_members_table_gains_last_team_columns(tmp_path, monkeypatch):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE members (alliance TEXT COLLATE NOCASE NOT NULL, name TEXT, rank TEXT, power INTEGER,
+                              choices TEXT, PRIMARY KEY (alliance, name));
+        INSERT INTO members VALUES ('DGET', 'Alice', 'R1', 1, '[]');
+    """)
+    con.commit()
+    con.close()
+    monkeypatch.setattr(store, "DB_PATH", path)
+    m = store.get_members("DGET")[0]
+    assert (m["last_slot"], m["last_role"]) == ("", "")  # old rows derive until edited
 
 
 def test_renaming_member_keeps_results():
@@ -205,7 +579,7 @@ def test_roster_is_attached_to_an_existing_battle():
     assert set(members) == {"Alice", "Bob"}
     assert (members["Alice"]["rank"], members["Alice"]["power"]) == ("R4", 5_000_000)
     assert (members["Alice"]["last_slot"], members["Alice"]["last_role"]) == ("Team B", "main")
-    assert members["Bob"]["last_slot"] == "Team B" and members["Bob"]["points"] == 0  # on the list, scored nothing
+    assert members["Bob"]["last_slot"] == "Team B" and members["Bob"]["points"] is None  # on the list, not in the results
     battle = store.get_battles(A)[0]
     assert battle["roster"] == {"team": "Team B", "main": 1, "sub": 1}
 
@@ -218,7 +592,7 @@ def test_old_battle_roster_does_not_count_and_follows_renames():
     members = store.get_members(A)
     old = next(m for m in members if m["name"] == "Old")
     old["orig_name"], old["name"] = "Old", "Older"
-    store.save_members(A, members)
+    store.save_members(A, members)  # the shown cells are derived, so nothing is frozen
     store.delete_battle(A, "2026-11-14 10:30:02")  # the old battle is now the latest, so its roster counts
     assert {m["name"]: m["last_slot"] for m in store.get_members(A) if m["name"] == "Older"} == {"Older": "Team A"}
 
@@ -292,8 +666,10 @@ def test_api_roundtrip():
     r = c.post("/api/import", json=roster).json()
     assert r["battles"][0]["roster"] == {"team": "A", "main": 1, "sub": 0}
     r = c.post("/api/assign").json()
-    assert [m["name"] for m in r["slots"]["A"]["main"]] == ["m2"] and r["slots"]["A"]["sub"] == []
-    assert r["unassigned"][0]["name"] == "m1" and r["unassigned"][0]["attendance"] == "attended"
+    # m1 is A-only; m2 signed up for both, so the balancing puts them on the empty team B
+    assert [m["name"] for m in r["slots"]["A"]["main"]] == ["m1"] and r["slots"]["A"]["sub"] == []
+    assert [m["name"] for m in r["slots"]["B"]["main"]] == ["m2"] and r["slots"]["B"]["main"][0]["spot"] == "merit"
+    assert r["unassigned"] == []
     assert c.get("/").status_code == 200
     assert c.delete(f"/api/battles/{bt}/roster").json()["battles"][0]["roster"] is None
     assert c.delete(f"/api/battles/{bt}").json()["battles"] == []
@@ -457,7 +833,7 @@ def test_alliances_cannot_see_or_change_each_others_data():
 
     state_b = b.get("/api/state").json()
     assert state_b["members"] == [] and state_b["battles"] == []
-    assert state_b["settings"]["slots"] == ["Team A", "Team B"] and state_b["settings"]["main"] == 20  # defaults
+    assert state_b["settings"]["slots"] == ["A", "B"] and state_b["settings"]["main"] == 20  # defaults
     assert a.get("/api/state").json()["settings"]["slots"] == ["Early", "Late"]
 
     # the same names and battle time can exist independently in both alliances
@@ -671,11 +1047,20 @@ def test_ocr_endpoint_maps_application_times_to_teams():
     r = c.post("/api/ocr?kind=applications", files=[("files", shot)])
     assert r.status_code == 200
     rows = r.json()["rows"]
-    assert [(x["name"][:3], x["power"], x["rank"], x["choices"]) for x in rows] == [("Jin", 70_700_000, "R3", ["Team B"])]
+    assert [(x["name"][:3], x["power"], x["rank"], x["choices"]) for x in rows] == [("Jin", 70_700_000, "R3", ["B"])]
     # importing it creates the member with the applied team
     c.post("/api/import", json={"kind": "applications", "rows": rows})
     member = next(m for m in c.get("/api/state").json()["members"] if m["name"].startswith("Jin"))
-    assert (member["rank"], member["power"], member["choices"]) == ("R3", 70_700_000, ["Team B"])
+    assert (member["rank"], member["power"], member["choices"]) == ("R3", 70_700_000, ["B"])
     # a screenshot of the wrong kind of screen finds no applicants instead of failing
     other = ("r.png", screenshot("type3_results.png"), "image/png")
     assert c.post("/api/ocr?kind=applications", files=[("files", other)]).json()["rows"] == []
+
+
+@needs_ocr
+def test_last_week_ocr_kind_parses_applications():
+    c = login_client()
+    shot = ("shot.png", screenshot("type1_applications.png"), "image/png")
+    r = c.post("/api/ocr?kind=last_week", files=[("files", shot)])
+    assert r.status_code == 200
+    assert [(x["name"][:3], x["choices"]) for x in r.json()["rows"]] == [("Jin", ["B"])]

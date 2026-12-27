@@ -1,6 +1,7 @@
 # Desert Storm Assignment
 
 Local web app that OCRs game screenshots (slot applications, power, attendance) and assigns members to time slots.
+Needs Python 3.11+ (the OCR runtime requires it).
 
     python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
     .venv/bin/uvicorn app.main:app --reload  # open http://127.0.0.1:8000 (--reload picks up code changes)
@@ -9,11 +10,18 @@ Local web app that OCRs game screenshots (slot applications, power, attendance) 
 OCR uses RapidOCR (see below); its models are downloaded automatically into the package on first use.
 
 Screenshot types: (1) the member list where players have requested to fight, (2) a team's assigned list, (3) a battle's
-results mail. See the sections below. Attendance is derived: scored points = attended, on the team list but no points =
-no-show, not on any list = neutral.
+results mail. See the sections below. OCR output is always reviewable before import.
 
-Priority: R4/R5 first, then last week attendance then power (or power then attendance, configurable). Each member gets the
-first choice with room; others are listed as not assigned. OCR output is always reviewable before import.
+The roster follows the alliance policy (`app/policy.py`), computed per team: 12 merit spots (R4/R5 plus the
+top-6 power and top-6 last-week VS sign-ups) and 18 rotation spots (last week's priority: signed up but wasn't
+selected > didn't sign up > was on a team list; VS score as the tie-break) - the subs are the tail of the
+rotation, so the first rotation members join the 20-strong main roster. A team with 20 or fewer sign-ups puts
+everyone on the main roster, and members who signed up for both teams are split to balance power. R4s type each member's VS score into
+the Members table. The first save of a new week (or its first applications import) snapshots the finished week
+(sign-ups, play status, VS scores, no-show marks) into the history and clears the weekly fields, so last week's
+applications are recorded even when entered by hand. After a match, mark members on the assignment result as
+no-show (rotation players are suspended for a week; leaders go to the back of the queue) or excused (keeps their
+priority).
 
 ## OCR models and screenshot size
 
@@ -25,26 +33,24 @@ Recognition does not depend on the screenshot's size: every image is first resiz
 positions are fixed fractions of the width (the game scales its UI with the screen width), and everything vertical
 (rank headers, request tags, B badges, the battle time) is found from the content itself, so different resolutions and
 aspect ratios give the same result. Take screenshots with some overlap so no row is only ever cut off (cut-off rows are
-skipped; overlapping rows are merged automatically). Names can still be misread - fix them in the review table.
+skipped; rows that read the same are merged automatically). Names can still be misread - fix them in the review table.
 
 ## Application list (type 1)
 
 A member who requested to fight has a red 請求出戰 tag on their card, with a coloured banner above it showing the
 battle day and time (`2026-11-21 09:00 ~ 09:30`). Members without the tag are ignored. The banner's colour changes per
-slot, so only its white text is read. Of the two times in an upload, the earlier is the first team (Team A) and the
-later the second (Team B); the day counts, so `11-20 19:00` is earlier than `11-21 09:00`. Times on cut-off cards also
+slot, so only its white text is read. Of the two times in an upload, the earlier belongs to the first team in Settings
+and the later to the second; the day counts, so `11-20 19:00` is earlier than `11-21 09:00`. Times on cut-off cards also
 count for that comparison. If the upload only contains one time, the team picked in the "Team" box is used (otherwise the
 time itself is shown for you to fix). Rank comes from the group header, as on the team list.
 
 ## Team list screenshots (type 2)
 
-Upload one team's pages in order, choose the team (Team A / Team B) and expand every rank group first (a collapsed
-group hides its members). Per row the app reads: name + hero power, role (blue B badge in the first column = main,
+Upload one team's pages in order, choose the team and expand every rank group first (a collapsed group hides its
+members). Per row the app reads: name + hero power, role (blue B badge in the first column = main,
 second column = sub, neither = not in this team and skipped), and rank from the group header (R1-R5, read by voting
 over several crops; check it in the review table). The rank carries over to the next page until a new header appears.
 Layout constants (columns, header colour) are at the top of `app/ocr.py`.
-
-Assignment fills each team with the first `main` members in priority order as main, the next `sub` as sub.
 
 ## Battle results (type 3) and team lists (type 2)
 
@@ -57,10 +63,37 @@ A team list is stored against an existing battle (`rosters` table: battle time, 
 the battle's results first, then pick that battle in the "Battle" dropdown when uploading the team list. The history
 shows which battles have a team list and lets you clear it.
 
-Attendance for the next assignment uses the latest battle plus any battle within 3 days of it (`RESULT_WINDOW` in
-`app/store.py`), so both teams' battles of the same event count together: scored points = attended, on a team list
-but no points = no-show, not on any list = neutral. A member's "last team" and points in the members table are
-derived from those battles and are read-only. "Clear applications" only clears the applied teams.
+"Last week's applications" (type 1 screenshots again) records the finished week's sign-ups into the latest history
+snapshot - use it when the applications arrived after the week had already rolled over, so the rotation priority
+still knows who applied but didn't play.
+
+The latest battle plus any battle within 3 days of it (`RESULT_WINDOW` in `app/store.py`) drive the Members table:
+points are read-only, and "last team" is filled from those team lists. Correct it by hand - a manual value also
+fills that member's row in the latest battle's team list, so a lost team-list screenshot can be entered in the
+Members table and still shows up in the Battle history (clearing the cell removes the member from the list).
+At the first save of a new week, the finished week is snapshotted into the history the roster policy uses, and
+the applied teams are cleared. "Clear applications" clears the applied teams without snapshoting.
+
+## Google Sheets export
+
+The Members table can be exported to a Google spreadsheet as four tabs, each holding only the members who
+applied for at least one team: the first team's exclusive sign-ups, the second team's exclusive sign-ups,
+the members who applied to both teams, and everyone who was not on last week's team list. Columns: name,
+rank, power (M), VS score, applied team, last applied team, last team, points ("-" when the member is not
+in any battle's results). R5/R4 are always on top; the A/B tabs put the merit picks next (of the 12 merit
+spots minus the leaders, half by power and half by VS - an odd spot goes to power), and the rest of every
+tab follows the rotation order: applied last week without a team > no last application > on the list with
+points > on the list without points, each by power. A fifth "Members (raw)" tab holds every member
+unfiltered with all fields (power in M). Each export replaces the tabs' contents (the Sheets API is free -
+no usage charges); members who were on last week's team list but scored nothing are marked red. After
+assigning, "Export assignment to Google Sheets" adds one roster tab per team (main then sub): name, power
+(M), merit/rotation/sub, last applied team, current applied team, last points.
+
+1. Create a Google Cloud project, enable the Google Sheets API, and create a service account with a JSON key.
+2. Create the spreadsheet and share it with the service account's email (Editor).
+3. Run the server with `GSHEETS_CREDENTIALS` pointing at the key file (in Docker, mount the file and set the env var).
+4. Paste the spreadsheet's ID (the long part of its URL) into Settings and save. Click "Export to Google Sheets"
+   under Members.
 
 ## Merging duplicate members
 
@@ -111,6 +144,12 @@ The image contains Python and RapidOCR with its models (downloaded at build time
 `/data/dsb.db` (`DSB_DB`), so keep `/data` on a volume. Publishing the port on 127.0.0.1 only is deliberate: put a reverse proxy that terminates HTTPS
 (e.g. Caddy) in front of it - login cookies are marked `Secure` when the proxy sends `X-Forwarded-Proto: https`.
 Building on an Apple Silicon Mac for an x86 server: `docker build --platform linux/amd64 ...`.
+
+For the Google Sheets export, mount the service-account key file and point `GSHEETS_CREDENTIALS` at it:
+
+    docker run -d --name dsb --restart unless-stopped -p 127.0.0.1:8000:8000 -v dsb-data:/data \
+      -v /path/to/gsheets-key.json:/run/secrets/gsheets.json:ro -e GSHEETS_CREDENTIALS=/run/secrets/gsheets.json \
+      dsb-assistant
 
 Run a single container (one uvicorn worker): the store is SQLite and the failed-login counter is in memory.
 Back up the database while it runs:

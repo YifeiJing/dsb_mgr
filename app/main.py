@@ -6,14 +6,13 @@ from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import auth, ocr, store
-from .assign import ATTENDANCE_LABELS, Member, assign, attendance_score
+from . import auth, ocr, policy, sheets, store
 
 app = FastAPI(title="沙漠风暴助手")
 api = auth.protected  # every route on it needs a logged-in account
 my_alliance = auth.require_alliance  # ...and only ever touches that account's own alliance
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-KINDS = {"applications", "assigned", "results"}
+KINDS = {"applications", "assigned", "results", "last_week"}
 
 
 class MembersBody(BaseModel):
@@ -25,6 +24,7 @@ class SettingsBody(BaseModel):
     main: int = 20
     sub: int = 10
     mode: str = "attendance"
+    sheet: str = ""  # Google spreadsheet ID for the export
 
 
 class MergeBody(BaseModel):
@@ -46,6 +46,7 @@ def state(alliance: str = Depends(my_alliance)):
 
 @api.put("/members")
 def put_members(body: MembersBody, alliance: str = Depends(my_alliance)):
+    store.rollover(alliance, store.get_members(alliance))  # the first save of a new week records the old week first
     store.save_members(alliance, body.members)
     return store.get_members(alliance)
 
@@ -86,9 +87,29 @@ async def run_ocr(kind: str, slot: str = "", files: list[UploadFile] = File(...)
             battle_times.add(page["battle_time"])
     if len(battle_times) > 1:
         raise HTTPException(422, f"Screenshots come from different battles ({', '.join(sorted(battle_times))}); upload one battle at a time.")
-    if kind == "applications":
+    if kind in ("applications", "last_week"):
         rows = ocr.resolve_slots(rows, slots, slot, seen)
     return {"rows": store.dedupe_rows(kind, rows), "battle_time": next(iter(battle_times), "")}
+
+
+@api.post("/export-sheets")
+async def export_sheets(alliance: str = Depends(my_alliance)):
+    try:
+        return await asyncio.to_thread(sheets.export_members, alliance)  # network call, keep the server responsive
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+@api.post("/export-assign-sheets")
+async def export_assign_sheets(alliance: str = Depends(my_alliance)):
+    try:
+        return await asyncio.to_thread(sheets.export_assign, alliance)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
 
 
 @api.post("/import")
@@ -101,8 +122,11 @@ def import_rows(body: ImportBody, alliance: str = Depends(my_alliance)):
             store.import_results(alliance, battle_time, body.rows)
         elif body.kind == "assigned":
             store.import_roster(alliance, battle_time, body.team, body.rows)
-        else:
-            store.save_members(alliance, store.import_applications(store.get_members(alliance), body.rows))
+        elif body.kind == "last_week":
+            store.import_last_week_applications(alliance, body.rows)
+        else:  # the new week's sign-ups: snapshot the finished week into history first
+            members = store.rollover(alliance, store.get_members(alliance))
+            store.save_members(alliance, store.import_applications(members, body.rows))
     except ValueError:
         raise HTTPException(400, "Battle time must look like 2026-11-14 10:30:02")
     except LookupError:
@@ -130,18 +154,13 @@ def reset_week(alliance: str = Depends(my_alliance)):
 
 @api.post("/assign")
 def run_assign(alliance: str = Depends(my_alliance)):
-    settings = store.get_settings(alliance)
-    stored = store.get_members(alliance)
-    members = [Member(m["name"], m["rank"], m["power"], attendance_score(m["last_slot"], m["points"]), m["choices"])
-               for m in stored]
-    points = {m["name"]: m["points"] for m in stored}
-    result, unassigned = assign(members, settings["slots"], settings["main"] + settings["sub"], settings["mode"])
-    dump = lambda m: {"name": m.name, "rank": m.rank, "power": m.power,
-                      "attendance": ATTENDANCE_LABELS[m.attendance], "points": points[m.name]}
+    result, unassigned = policy.assign(store.get_members(alliance), store.get_settings(alliance)["slots"],
+                                       store.last_week(alliance))
+    dump = lambda m: {"name": m["name"], "rank": m["rank"], "power": m["power"], "spot": m.get("spot", "")}
     return {
-        "slots": {s: {"main": [dump(m) for m in ms[: settings["main"]]],
-                      "sub": [dump(m) for m in ms[settings["main"]:]]} for s, ms in result.items()},
-        "unassigned": [{**dump(m), "reason": r} for m, r in unassigned],
+        "slots": {s: {"main": [dump(m) for m in g["main"]], "sub": [dump(m) for m in g["sub"]]}
+                  for s, g in result.items()},
+        "unassigned": [{**dump(m), "reason": m["reason"]} for m in unassigned],
     }
 
 

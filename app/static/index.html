@@ -35,15 +35,10 @@
     <label>Teams / time slots (comma separated) <input id="slots" type="text" size="40"></label>
     <label>Main members <input id="mainCount" type="number" min="0" style="width:4em"></label>
     <label>Sub members <input id="subCount" type="number" min="0" style="width:4em"></label>
-    <label>Order R1-R3 by
-      <select id="mode">
-        <option value="attendance">last week attendance, then power</option>
-        <option value="power">power, then last week attendance</option>
-      </select>
-    </label>
+    <label title="The long ID from the spreadsheet's URL; shared with the service account">Google spreadsheet ID <input id="sheet" type="text" size="44"></label>
     <button id="saveSettings">Save settings</button>
   </div>
-  <div class="muted">Main members can join 5 minutes before the battle, subs after it starts. R4/R5 are always placed first, then the best-ranked fill the main spots. Attendance: scored points last week &gt; was not assigned &gt; assigned but scored nothing.</div>
+  <div class="muted">Each team gets 12 merit spots (R4/R5 + top power + top last-week VS) and 18 rotation spots by last week's priority - the subs are the tail of the rotation, so the first 8 rotation members join the 20-strong main roster. A team with 20 or fewer sign-ups puts everyone on the main roster. Both-team sign-ups are split to balance power.</div>
 </section>
 
 <section>
@@ -53,6 +48,7 @@
       <option value="applications">1. Applications (slot + power)</option>
       <option value="assigned">2. Team list of a stored battle (one team per upload)</option>
       <option value="results">3. Last week's battle results (points)</option>
+      <option value="last_week">4. Last week's applications (fills the rotation priority)</option>
     </select>
     <label id="slotLabel">Team <select id="slot"></select></label>
     <label id="battleLabel">Battle <select id="battle"></select></label>
@@ -70,11 +66,12 @@
       <button id="addMember">Add member</button>
       <button id="saveMembers">Save members</button>
       <button id="mergeBtn" title="Tick the same player recognised under different names">Merge selected</button>
+      <button id="exportSheets" title="Only members with applied teams, sorted by points">Export to Google Sheets</button>
       <input id="filter" type="text" placeholder="Filter by name" size="16">
     </div>
     <div id="mergePanel"></div>
     <table>
-      <thead><tr><th></th><th>Name</th><th>Rank</th><th>Power (M)</th><th>Applied teams (comma separated)</th><th title="From the stored team lists">Last team</th><th title="From the stored battle results">Points</th><th></th></tr></thead>
+      <thead><tr><th></th><th>Name</th><th>Rank</th><th>Power (M)</th><th title="This week's total VS score; used for next week's merit spots">VS score</th><th>Applied teams (comma separated)</th><th title="The teams applied to last week; correcting it fixes the rotation priority">Last applied teams</th><th title="Team and role; filled from the stored team lists unless changed by hand">Last team</th><th title="From the stored battle results">Points</th><th></th></tr></thead>
       <tbody id="members"></tbody>
     </table>
   </details>
@@ -88,7 +85,7 @@
 
 <section>
   <h2>5. Assignment</h2>
-  <div class="row"><button id="assign">Assign</button></div>
+  <div class="row"><button id="assign">Assign</button><button id="exportAssignSheets">Export assignment to Google Sheets</button></div>
   <div id="result"></div>
 </section>
 
@@ -129,7 +126,7 @@ function renderSettings() {
   $("slots").value = s.slots.join(", ");
   $("mainCount").value = s.main;
   $("subCount").value = s.sub;
-  $("mode").value = s.mode;
+  $("sheet").value = s.sheet || "";
   $("slot").replaceChildren(h("option", { value: "" }), ...s.slots.map((x) => h("option", { value: x, textContent: x })));
   updateSlotPicker();
 }
@@ -155,16 +152,25 @@ function memberRow(m) {
   rank.value = m.rank;
   const shownPower = toM(m.power);  // untouched values keep their exact stored number
   const power = h("input", { type: "number", step: "0.1", min: "0", value: shownPower, style: "width:6em" });
+  const vsScore = h("input", { type: "number", min: "0", value: m.vs_score || 0, style: "width:7em" });
   const choices = h("input", { type: "text", value: m.choices.join(", ") });
+  const lastChoices = h("input", { type: "text", value: (m.last_choices || []).join(", "), style: "width:8em" });
+  const lastSlot = h("input", { type: "text", value: m.last_slot || "", style: "width:7em" });
+  const lastRole = h("select", {},
+    ...[["", "-"], ["main", "main"], ["sub", "sub"]].map(([v, t]) => h("option", { value: v, textContent: t })));
+  lastRole.value = m.last_role || "";
   const pick = h("input", { type: "checkbox" });
   tr.picked = () => pick.checked;
   tr.matches = (q) => name.value.toLowerCase().includes(q);
   tr.read = () => ({
     name: name.value, orig_name: m.name, rank: rank.value, power: power.value === shownPower ? (m.power || 0) : fromM(power.value),
-    choices: splitList(choices.value),
+    vs_score: +vsScore.value || 0, choices: splitList(choices.value), last_choices: splitList(lastChoices.value),
+    last_slot: lastSlot.value, last_role: lastRole.value,
   });
   tr.append(
-    h("td", {}, pick), h("td", {}, name), h("td", {}, rank), h("td", {}, power, " M"), h("td", {}, choices), h("td", { class: "muted", textContent: m.last_slot ? `${m.last_slot} (${m.last_role})` : "-" }), h("td", { textContent: m.points.toLocaleString() }),
+    h("td", {}, pick), h("td", {}, name), h("td", {}, rank), h("td", {}, power, " M"), h("td", {}, vsScore), h("td", {}, choices),
+    h("td", {}, lastChoices), h("td", {}, lastSlot, " ", lastRole),
+    h("td", { textContent: m.points != null ? m.points.toLocaleString() : "-" }),
     h("td", {}, h("button", { textContent: "x", onclick: () => { tr.remove(); updateCount(); } })),
   );
   return tr;
@@ -266,7 +272,8 @@ async function load() {
 
 $("saveSettings").onclick = async () => {
   state.settings = await api("/api/settings", json("PUT", {
-    slots: splitList($("slots").value), main: +$("mainCount").value || 0, sub: +$("subCount").value || 0, mode: $("mode").value,
+    slots: splitList($("slots").value), main: +$("mainCount").value || 0, sub: +$("subCount").value || 0,
+    sheet: $("sheet").value,
   }));
   renderSettings();
   say("Settings saved.");
@@ -277,8 +284,16 @@ $("resetWeek").onclick = async () => {
   renderMembers();
   say("Applications cleared.");
 };
+$("exportSheets").onclick = async () => {
+  say("Exporting...");
+  try {
+    const { url, count } = await api("/api/export-sheets", { method: "POST" });
+    $("status").replaceChildren(`Exported ${count} member${count === 1 ? "" : "s"} to Google Sheets - `,
+      h("a", { href: url, target: "_blank", rel: "noopener", textContent: "open the sheet" }));
+  } catch (e) { say("Export failed: " + e.message); }
+};
 $("addMember").onclick = () => {
-  $("members").prepend(memberRow({ name: "", rank: "R1", power: 0, choices: [], last_slot: "", last_role: "", points: 0 }));
+  $("members").prepend(memberRow({ name: "", rank: "R1", power: 0, vs_score: 0, choices: [], last_slot: "", last_role: "", points: 0 }));
   updateCount();
 };
 $("saveMembers").onclick = async () => {
@@ -310,14 +325,14 @@ $("recognize").onclick = async () => {
 function renderReview() {
   const { kind, rows } = pending;
   if (!rows.length) return $("review").replaceChildren(h("div", { class: "muted", textContent: "No rows recognized." }));
-  const valueHead = { applications: "Power (M) / teams", assigned: "Team / role / power (M)", results: "Points" }[kind];
+  const valueHead = { applications: "Power (M) / teams", last_week: "Power (M) / teams", assigned: "Team / role / power (M)", results: "Points" }[kind];
   const trs = rows.map((r, i) => {
     const name = h("input", { type: "text", value: r.name, oninput: (e) => (r.name = e.target.value) });
     const rank = h("select", { onchange: (e) => (r.rank = e.target.value) },
       ...["", ...RANKS].map((x) => h("option", { value: x, textContent: x || "-" })));
     rank.value = r.rank || "";
     const val = h("td");
-    if (kind === "applications") {
+    if (kind === "applications" || kind === "last_week") {
       val.append(
         h("input", { type: "number", step: "0.1", value: toM(r.power), style: "width:6em", oninput: (e) => (r.power = fromM(e.target.value)) }), "M ",
         h("input", { type: "text", value: r.choices.join(", "), style: "width:12em", oninput: (e) => (r.choices = splitList(e.target.value)) }));
@@ -348,7 +363,8 @@ function renderReview() {
     h("table", {}, h("thead", {}, h("tr", {}, ...["Name", "Rank", valueHead, "OCR text", ""].map((t) => h("th", { textContent: t })))),
       h("tbody", {}, ...trs)),
     h("div", { class: "row", style: "margin-top:8px" },
-      h("button", { textContent: "Import into members", onclick: importRows })),
+      h("button", { textContent: kind === "last_week" ? "Record into last week's history" : "Import into members",
+        onclick: importRows })),
   );
 }
 async function importRows() {
@@ -370,30 +386,73 @@ $("assign").onclick = async () => {
   renderResult();
   say("Assignment done.");
 };
+$("exportAssignSheets").onclick = async () => {
+  say("Exporting...");
+  try {
+    const { url, count } = await api("/api/export-assign-sheets", { method: "POST" });
+    $("status").replaceChildren(`Exported ${count} members to Google Sheets - `,
+      h("a", { href: url, target: "_blank", rel: "noopener", textContent: "open the sheet" }));
+  } catch (e) { say("Export failed: " + e.message); }
+};
 
 function slotText(name, group) {
   const fmt = (title, list) => `${title} (${list.length})\n` + list.map((m, i) => `${i + 1}. ${m.name}`).join("\n");
   return `${name}\n${fmt("Main", group.main)}\n${fmt("Sub", group.sub)}`;
 }
+function markRow(m, mark) {
+  const member = state.members.find((x) => x.name === m.name);
+  if (!member) return;
+  member.mark = mark;
+  return async () => {
+    say("Saving...");
+    try {
+      state.members = await api("/api/members", json("PUT", { members: state.members }));
+      renderMembers();
+      say(`${m.name} marked ${mark || "clear"}.`);
+    } catch (e) { say("Save failed: " + e.message); }
+  };
+}
 function memberTable(list) {
   return h("table", {}, h("tbody", {}, ...list.map((m, i) => h("tr", { class: /R[45]/.test(m.rank) ? "leader" : "" },
     h("td", { textContent: i + 1 }), h("td", { textContent: m.name }), h("td", { textContent: m.rank }),
-    h("td", { textContent: fmtM(m.power) }), h("td", { class: "muted", textContent: m.attendance })))));
+    h("td", { textContent: fmtM(m.power) }), h("td", { class: "muted", textContent: m.spot || "" }),
+    h("td", {},
+      h("button", { textContent: "No-show", onclick: markRow(m, "no_show") }), " ",
+      h("button", { textContent: "Excused", onclick: markRow(m, "excused") }), " ",
+      h("button", { textContent: "Clear", onclick: markRow(m, null) }))))));
 }
 function renderResult() {
   const { slots, unassigned } = lastResult;
-  const { main, sub } = state.settings;
-  const boxes = Object.entries(slots).map(([name, g]) => h("div", { class: "slot" },
-    h("div", { class: "row" },
-      h("strong", { textContent: name }),
-      h("button", { textContent: "Copy", onclick: () => { navigator.clipboard.writeText(slotText(name, g)); say(`Copied ${name}.`); } })),
-    h("div", { class: "muted", textContent: `Main ${g.main.length}/${main}` }), memberTable(g.main),
-    h("div", { class: "muted", style: "margin-top:8px", textContent: `Sub ${g.sub.length}/${sub}` }), memberTable(g.sub)));
+  const boxes = Object.entries(slots).map(([name, g]) => {
+    const merit = g.main.filter((m) => m.spot === "merit");
+    const rotation = g.main.filter((m) => m.spot === "rotation");
+    const meritPower = (merit.reduce((s, m) => s + (m.power || 0), 0) / 1e6).toFixed(1);
+    const rotationPower = ((rotation.reduce((s, m) => s + (m.power || 0), 0)
+                            + g.sub.reduce((s, m) => s + (m.power || 0), 0)) / 1e6).toFixed(1);
+    return h("div", { class: "slot" },
+      h("div", { class: "row" },
+        h("strong", { textContent: name }),
+        h("button", { textContent: "Copy", onclick: () => { navigator.clipboard.writeText(slotText(name, g)); say(`Copied ${name}.`); } })),
+      h("div", { class: "muted", textContent: `Merit ${merit.length}/12 - power ${meritPower}M` }),
+      memberTable(merit),
+      h("div", { class: "muted", style: "margin-top:8px",
+        textContent: `Rotation ${rotation.length + g.sub.length}/18 (${rotation.length} main, ${g.sub.length} sub) - power ${rotationPower}M` }),
+      memberTable(rotation),
+      ...(g.sub.length ? [h("div", { class: "muted", style: "margin-top:4px", textContent: "Subs" }),
+                          memberTable(g.sub)] : []));
+  });
+  const signedUp = unassigned.filter((m) => m.reason !== "not signed up for a slot");
+  const noSignup = unassigned.filter((m) => m.reason === "not signed up for a slot");
+  const rows = (list, withReason) => h("table", {}, h("tbody", {}, ...list.map((m) => h("tr", {},
+    h("td", { textContent: m.name }), h("td", { textContent: m.rank }),
+    h("td", { textContent: fmtM(m.power) }),
+    ...(withReason ? [h("td", { class: "muted", textContent: m.reason })] : [])))));
   const un = h("div", { class: "slot" },
-    h("strong", { textContent: `Not assigned: ${unassigned.length}` }),
-    h("table", {}, h("tbody", {}, ...unassigned.map((m) => h("tr", {},
-      h("td", { textContent: m.name }), h("td", { textContent: m.rank }),
-      h("td", { textContent: fmtM(m.power) }), h("td", { class: "muted", textContent: m.reason }))))));
+    h("strong", { textContent: `Signed up, no spot: ${signedUp.length}` }),
+    rows(signedUp, true),
+    h("details", { style: "margin-top:8px" },
+      h("summary", {}, h("strong", { textContent: `Didn't sign up: ${noSignup.length}` })),
+      rows(noSignup, false)));
   $("result").replaceChildren(h("div", { class: "slots" }, ...boxes, un));
 }
 

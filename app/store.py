@@ -7,7 +7,7 @@ import threading
 from datetime import datetime, timedelta
 
 DB_PATH = os.environ.get("DSB_DB", os.path.join(os.path.dirname(__file__), "..", "dsb.db"))
-DEFAULT_SETTINGS = {"slots": ["A", "B"], "main": 20, "sub": 10, "mode": "attendance"}
+DEFAULT_SETTINGS = {"slots": ["A", "B"], "main": 20, "sub": 10, "mode": "attendance", "sheet": ""}
 FUZZY_CUTOFF = 0.85
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # Attendance is judged from the latest battle and any other battle within this window of it
@@ -22,6 +22,7 @@ _schema_lock = threading.Lock()
 # Tables whose rows belong to an alliance; the alliance column is NOCASE so "dget" and "DGET" are one alliance.
 ALLIANCE_TABLES = {
     "members": ("alliance TEXT COLLATE NOCASE NOT NULL, name TEXT, rank TEXT, power INTEGER, choices TEXT,"
+                " last_slot TEXT, last_role TEXT, vs_score INTEGER, mark TEXT,"
                 " PRIMARY KEY (alliance, name)", "name, rank, power, choices"),
     "results": ("alliance TEXT COLLATE NOCASE NOT NULL, battle_time TEXT, name TEXT, points INTEGER,"
                 " PRIMARY KEY (alliance, battle_time, name)", "battle_time, name, points"),
@@ -53,6 +54,13 @@ def _ensure_schema() -> None:
                     con.execute(f"DROP TABLE {table}_legacy")
                 else:
                     con.execute(f"CREATE TABLE IF NOT EXISTS {table} ({ddl})")
+            for col, typ in (("last_slot", "TEXT"), ("last_role", "TEXT"), ("vs_score", "INTEGER"), ("mark", "TEXT")):
+                if col not in _columns(con, "members"):  # columns added after the first release
+                    con.execute(f"ALTER TABLE members ADD COLUMN {col} {typ}")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS weeks (alliance TEXT COLLATE NOCASE NOT NULL, name TEXT, week TEXT,"
+                " choices TEXT, played TEXT, vs_score INTEGER, mark TEXT, PRIMARY KEY (alliance, week, name))"
+            )
             con.execute(
                 "CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY COLLATE NOCASE, password_hash TEXT,"
                 " is_admin INTEGER, created_at INTEGER, alliance TEXT COLLATE NOCASE NOT NULL DEFAULT 'Default')"
@@ -150,34 +158,55 @@ def delete_roster(alliance: str, battle_time: str) -> None:
         con.execute("DELETE FROM rosters WHERE alliance = ? AND battle_time = ?", (alliance, battle_time))
 
 
-def get_members(alliance: str) -> list[dict]:
-    """Members plus read-only fields derived from the current battles.
+def _derived_teams(alliance: str) -> dict[str, tuple[str, str]]:
+    """name -> (team, role) from the current battles' team lists."""
+    current = [b["battle_time"] for b in get_battles(alliance) if b["current"]]
+    if not current:
+        return {}
+    marks = ",".join("?" * len(current))
+    with connect() as con:
+        return {r["name"]: (r["team"], r["role"]) for r in con.execute(
+            f"SELECT name, team, role FROM rosters WHERE alliance = ? AND battle_time IN ({marks})"
+            " ORDER BY battle_time", [alliance, *current])}
 
-    points: their points. last_slot / last_role: the team and role they were on in a current battle's team list.
+
+def get_members(alliance: str) -> list[dict]:
+    """Members plus fields derived from the current battles and the last week's snapshot.
+
+    points: their points (None when not in the results). last_slot / last_role: a manually saved team and role,
+    or the team list of a current battle when no manual value is saved. last_choices: the teams they applied
+    to last week (editable - correcting it fixes the rotation priority's history).
     """
+    roster = _derived_teams(alliance)
+    last = last_week(alliance)
     current = [b["battle_time"] for b in get_battles(alliance) if b["current"]]
     marks = ",".join("?" * len(current))
     with connect() as con:
-        rows = con.execute("SELECT name, rank, power, choices FROM members WHERE alliance = ?"
-                           " ORDER BY name COLLATE NOCASE", (alliance,)).fetchall()
+        rows = con.execute(
+            "SELECT name, rank, power, choices, last_slot, last_role, vs_score, mark FROM members WHERE alliance = ?"
+            " ORDER BY name COLLATE NOCASE", (alliance,)).fetchall()
         points = dict(con.execute(
             f"SELECT name, SUM(points) FROM results WHERE alliance = ? AND battle_time IN ({marks}) GROUP BY name",
             [alliance, *current]
         ).fetchall()) if current else {}
-        roster = {
-            r["name"]: (r["team"], r["role"])
-            for r in con.execute(
-                f"SELECT name, team, role FROM rosters WHERE alliance = ? AND battle_time IN ({marks})"
-                " ORDER BY battle_time", [alliance, *current]
-            )
-        } if current else {}
-    return [{**dict(r), "choices": json.loads(r["choices"] or "[]"), "points": points.get(r["name"], 0),
-             "last_slot": roster.get(r["name"], ("", ""))[0], "last_role": roster.get(r["name"], ("", ""))[1]}
+    return [{**dict(r), "choices": json.loads(r["choices"] or "[]"),
+             "points": points.get(r["name"]),  # None = not in any current battle's results
+             "last_slot": r["last_slot"] if r["last_slot"] is not None else roster.get(r["name"], ("", ""))[0],
+             "last_role": r["last_role"] if r["last_role"] is not None else roster.get(r["name"], ("", ""))[1],
+             "vs_score": r["vs_score"] or 0, "mark": r["mark"],
+             "last_choices": (last.get(r["name"]) or {}).get("choices", [])}
             for r in rows]
 
 
 def save_members(alliance: str, members: list[dict]) -> None:
-    """Replace all members. A row carrying `orig_name` that differs from `name` is a rename: keep its history."""
+    """Replace all members. A row carrying `orig_name` that differs from `name` is a rename: keep its history.
+
+    last_slot / last_role are saved only when they differ from the value derived from the team lists -
+    the page always sends the shown cell, so an untouched cell (equal to the derived value) keeps deriving.
+    A manually set last team also becomes that member's row in the latest battle's team list (and clearing
+    it removes the row), so a lost team-list screenshot can be filled in by hand in the Members table.
+    """
+    derived = _derived_teams(alliance)
     with connect() as con:
         for m in members:
             orig, name = m.get("orig_name"), m.get("name", "").strip()
@@ -186,14 +215,49 @@ def save_members(alliance: str, members: list[dict]) -> None:
                     con.execute(f"UPDATE OR REPLACE {table} SET name = ? WHERE alliance = ? AND name = ?",
                                 (name, alliance, orig))
         con.execute("DELETE FROM members WHERE alliance = ?", (alliance,))
+        rows, manual = [], []
+        for m in members:
+            name = m.get("name", "").strip()
+            if not name:
+                continue
+            slot, role = m.get("last_slot"), m.get("last_role")
+            if slot is not None:
+                slot = None if str(slot).strip() == derived.get(name, ("", ""))[0] else str(slot).strip()
+            if role is not None:
+                role = None if str(role).strip() == derived.get(name, ("", ""))[1] else str(role).strip()
+            rows.append((alliance, name, m.get("rank") or "R1", int(m.get("power") or 0),
+                         json.dumps(m.get("choices") or []), slot, role,
+                         int(m.get("vs_score") or 0),
+                         m.get("mark") if m.get("mark") in ("no_show", "excused") else None))
+            if slot is not None:
+                manual.append((name, slot, role or ""))
         con.executemany(
-            "INSERT OR REPLACE INTO members (alliance, name, rank, power, choices) VALUES (?, ?, ?, ?, ?)",
-            [
-                (alliance, m["name"].strip(), m.get("rank") or "R1", int(m.get("power") or 0),
-                 json.dumps(m.get("choices") or []))
-                for m in members if m.get("name", "").strip()
-            ],
-        )
+            "INSERT OR REPLACE INTO members (alliance, name, rank, power, choices, last_slot, last_role, vs_score, mark)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        battle = con.execute("SELECT MAX(battle_time) FROM results WHERE alliance = ?", (alliance,)).fetchone()[0]
+        if battle:
+            for name, slot, role in manual:
+                if slot:
+                    con.execute("INSERT OR REPLACE INTO rosters (alliance, battle_time, name, team, role)"
+                                " VALUES (?, ?, ?, ?, ?)", (alliance, battle, name, slot, role))
+                else:
+                    con.execute("DELETE FROM rosters WHERE alliance = ? AND battle_time = ? AND name = ?",
+                                (alliance, battle, name))
+        # a corrected "last applied teams" cell fixes the latest week's history (the rotation priority)
+        week = con.execute("SELECT MAX(week) FROM weeks WHERE alliance = ?", (alliance,)).fetchone()[0] \
+            or datetime.now().strftime("%G-W%V")
+        stored_last = {r["name"]: json.loads(r["choices"] or "[]") for r in con.execute(
+            "SELECT name, choices FROM weeks WHERE alliance = ? AND week = ?", (alliance, week))}
+        for m in members:
+            name = m.get("name", "").strip()
+            if not name or "last_choices" not in m:
+                continue
+            choices = list(m.get("last_choices") or [])
+            if choices != stored_last.get(name, []):
+                con.execute(
+                    "INSERT INTO weeks (alliance, name, week, choices, played, vs_score, mark) VALUES (?, ?, ?, ?, '', 0, NULL)"
+                    " ON CONFLICT (alliance, week, name) DO UPDATE SET choices = excluded.choices",
+                    (alliance, name, week, json.dumps(choices)))
 
 
 def get_settings(alliance: str) -> dict:
@@ -208,6 +272,7 @@ def save_settings(alliance: str, settings: dict) -> None:
         "main": max(0, int(settings.get("main", 20))),
         "sub": max(0, int(settings.get("sub", 10))),
         "mode": "power" if settings.get("mode") == "power" else "attendance",
+        "sheet": str(settings.get("sheet") or "").strip()[:100],  # Google spreadsheet ID for the export
     }
     with connect() as con:
         con.execute("INSERT OR REPLACE INTO settings (alliance, data) VALUES (?, ?)", (alliance, json.dumps(clean)))
@@ -248,8 +313,15 @@ def new_member(name: str) -> dict:
     return {"name": name, "rank": "R1", "power": 0, "choices": []}
 
 
+def _derived_free(members: list[dict]) -> list[dict]:
+    """Drop fields derived from results/rosters/history before re-saving, so an import doesn't freeze them
+    into stored data."""
+    return [{k: v for k, v in m.items() if k not in ("points", "last_slot", "last_role", "last_choices")}
+            for m in members]
+
+
 def import_applications(members: list[dict], rows: list[dict]) -> list[dict]:
-    """Merge reviewed application rows into the member list (fuzzy name match, create if missing)."""
+    """Merge reviewed application rows into the member list (exact name match, create if missing)."""
     for row in rows:
         name = (row.get("name") or "").strip()
         if not name:
@@ -263,7 +335,34 @@ def import_applications(members: list[dict], rows: list[dict]) -> list[dict]:
         if int(row.get("power") or 0) > 0:
             m["power"] = int(row["power"])
         m["choices"] += [c for c in row.get("choices") or [] if c not in m["choices"]]
-    return members
+    return _derived_free(members)
+
+
+def import_last_week_applications(alliance: str, rows: list[dict]) -> None:
+    """Record the finished week's sign-ups from a screenshot into the latest history snapshot.
+
+    Fills the `choices` of the most recent week's rows (the snapshot may have missed the applications),
+    so the rotation priority sees who applied last week but didn't play. Unknown names become members.
+    """
+    with connect() as con:
+        week = con.execute("SELECT MAX(week) FROM weeks WHERE alliance = ?", (alliance,)).fetchone()[0]
+    if not week:
+        week = datetime.now().strftime("%G-W%V")
+    members = get_members(alliance)
+    with connect() as con:
+        for row in rows:
+            name = (row.get("name") or "").strip()
+            if not name:
+                continue
+            m = find_member(members, name)
+            if m is None:
+                m = new_member(name)
+                members.append(m)
+            con.execute(
+                "INSERT INTO weeks (alliance, name, week, choices, played, vs_score, mark) VALUES (?, ?, ?, ?, '', 0, NULL)"
+                " ON CONFLICT (alliance, week, name) DO UPDATE SET choices = excluded.choices",
+                (alliance, m["name"], week, json.dumps(row.get("choices") or [])))
+    save_members(alliance, _derived_free(members))
 
 
 def import_results(alliance: str, battle_time: str, rows: list[dict]) -> None:
@@ -279,7 +378,7 @@ def import_results(alliance: str, battle_time: str, rows: list[dict]) -> None:
             m = new_member(name)
             members.append(m)
         pairs.append((alliance, battle_time, m["name"], int(row.get("points") or 0)))
-    save_members(alliance, members)
+    save_members(alliance, _derived_free(members))
     with connect() as con:
         con.executemany("INSERT OR REPLACE INTO results VALUES (?, ?, ?, ?)", pairs)
 
@@ -307,7 +406,7 @@ def import_roster(alliance: str, battle_time: str, team: str, rows: list[dict]) 
         if not m["power"] and int(row.get("power") or 0) > 0:
             m["power"] = int(row["power"])
         entries.append((alliance, battle_time, m["name"], team, role))
-    save_members(alliance, members)
+    save_members(alliance, _derived_free(members))
     with connect() as con:
         con.executemany("INSERT OR REPLACE INTO rosters VALUES (?, ?, ?, ?, ?)", entries)
 
@@ -327,8 +426,8 @@ def merge_members(alliance: str, names: list[str], final: str) -> None:
     marks = ",".join("?" * len(names))
     with connect() as con:
         found = {r["name"]: r for r in con.execute(
-            f"SELECT name, rank, power, choices FROM members WHERE alliance = ? AND name IN ({marks})",
-            [alliance, *names])}
+            f"SELECT name, rank, power, choices, last_slot, last_role, vs_score, mark FROM members"
+            f" WHERE alliance = ? AND name IN ({marks})", [alliance, *names])}
         if len(found) != len(names):
             raise LookupError("Some selected members no longer exist.")
         if final not in names and con.execute(
@@ -341,6 +440,9 @@ def merge_members(alliance: str, names: list[str], final: str) -> None:
         choices: list[str] = []
         for n in sorted(names, key=lambda n: n != final):  # the kept member's own preferences come first
             choices += [c for c in json.loads(found[n]["choices"] or "[]") if c not in choices]
+        # a manually saved last team survives the merge (the kept member's own wins)
+        carry = lambda k: (found[final][k] if final in found and found[final][k] is not None
+                           else next((found[n][k] for n in names if found[n][k] is not None), None))
 
         points: dict[str, int] = {}
         for r in con.execute(f"SELECT battle_time, points FROM results WHERE alliance = ? AND name IN ({marks})",
@@ -354,8 +456,30 @@ def merge_members(alliance: str, names: list[str], final: str) -> None:
 
         for table in ("results", "rosters", "members"):
             con.execute(f"DELETE FROM {table} WHERE alliance = ? AND name IN ({marks})", [alliance, *names])
-        con.execute("INSERT INTO members (alliance, name, rank, power, choices) VALUES (?, ?, ?, ?, ?)",
-                    (alliance, final, rank, power, json.dumps(choices)))
+        con.execute("INSERT INTO members (alliance, name, rank, power, choices, last_slot, last_role, vs_score, mark)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (alliance, final, rank, power, json.dumps(choices), carry("last_slot"), carry("last_role"),
+                     max(found[n]["vs_score"] or 0 for n in names),
+                     "no_show" if any(found[n]["mark"] == "no_show" for n in names)
+                     else "excused" if any(found[n]["mark"] == "excused" for n in names) else None))
+        # the latest week's history follows the merge too (the rotation priority)
+        week = con.execute("SELECT MAX(week) FROM weeks WHERE alliance = ?", (alliance,)).fetchone()[0]
+        if week:
+            rows = con.execute(
+                f"SELECT name, choices, played, vs_score, mark FROM weeks WHERE alliance = ? AND week = ?"
+                f" AND name IN ({marks})", [alliance, week, *names]).fetchall()
+            if rows:
+                con.execute(f"DELETE FROM weeks WHERE alliance = ? AND week = ? AND name IN ({marks})",
+                            [alliance, week, *names])
+                con.execute(
+                    "INSERT INTO weeks (alliance, name, week, choices, played, vs_score, mark) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (alliance, final, week,
+                     json.dumps(sorted({c for r in rows for c in json.loads(r["choices"] or "[]")})),
+                     "main" if any(r["played"] == "main" for r in rows)
+                     else "sub" if any(r["played"] == "sub" for r in rows) else "",
+                     max(r["vs_score"] or 0 for r in rows),
+                     "no_show" if any(r["mark"] == "no_show" for r in rows)
+                     else "excused" if any(r["mark"] == "excused" for r in rows) else None))
         con.executemany("INSERT INTO results VALUES (?, ?, ?, ?)", [(alliance, bt, final, p) for bt, p in points.items()])
         con.executemany("INSERT INTO rosters VALUES (?, ?, ?, ?, ?)",
                         [(alliance, bt, final, team, role) for bt, (team, role) in roster.items()])
@@ -364,4 +488,50 @@ def merge_members(alliance: str, names: list[str], final: str) -> None:
 def reset_week(members: list[dict]) -> list[dict]:
     for m in members:
         m["choices"] = []
+    return _derived_free(members)
+
+
+def _snapshot_week(alliance: str, con: sqlite3.Connection, derived: dict) -> bool:
+    """Record the stored members' state into the `weeks` history, once per ISO week.
+
+    Runs before the members table is overwritten - by the weekly rollover or by the first save of a new
+    week - so last week's applications are captured even when entered by hand instead of imported.
+    """
+    week = datetime.now().strftime("%G-W%V")
+    if con.execute("SELECT 1 FROM weeks WHERE alliance = ? AND week = ? LIMIT 1", (alliance, week)).fetchone():
+        return False
+    con.executemany(
+        "INSERT INTO weeks (alliance, name, week, choices, played, vs_score, mark) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(alliance, r["name"], week, r["choices"],
+          r["last_role"] if r["last_role"] is not None else derived.get(r["name"], ("", ""))[1],
+          r["vs_score"] or 0, r["mark"])
+         for r in con.execute("SELECT name, choices, last_role, vs_score, mark FROM members WHERE alliance = ?",
+                              (alliance,))])
+    return True
+
+
+def rollover(alliance: str, members: list[dict]) -> list[dict]:
+    """Snapshot the finished week into the `weeks` history and clear the weekly fields, once per ISO week.
+
+    Called when the next week's applications are imported; the history drives the roster policy's
+    rotation tiers and no-show penalties.
+    """
+    with connect() as con:
+        if not _snapshot_week(alliance, con, _derived_teams(alliance)):
+            return members
+    for m in members:
+        m["choices"], m["vs_score"], m["mark"] = [], 0, None
     return members
+
+
+def last_week(alliance: str) -> dict[str, dict]:
+    """Each member's snapshot from the most recent week: {choices, played, vs_score, mark}."""
+    with connect() as con:
+        week = con.execute("SELECT MAX(week) FROM weeks WHERE alliance = ?", (alliance,)).fetchone()[0]
+        if not week:
+            return {}
+        return {r["name"]: {"choices": json.loads(r["choices"] or "[]"), "played": r["played"],
+                            "vs_score": r["vs_score"] or 0, "mark": r["mark"]}
+                for r in con.execute(
+                    "SELECT name, choices, played, vs_score, mark FROM weeks WHERE alliance = ? AND week = ?",
+                    (alliance, week))}
